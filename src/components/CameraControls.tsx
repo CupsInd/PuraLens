@@ -68,6 +68,13 @@ export const CameraControls: React.FC<CameraControlsProps> = ({
           Scene
         </button>
 
+        <span
+          title={`Build ${__BUILD_TIME__}`}
+          className="rounded-full bg-black/45 px-2 py-0.5 font-mono text-[10px] font-medium text-zinc-300 ring-1 ring-white/10 backdrop-blur-md"
+        >
+          v{__APP_VERSION__} ({__BUILD_COMMIT__})
+        </span>
+
         <div className="flex items-center gap-2">
           <button
             type="button"

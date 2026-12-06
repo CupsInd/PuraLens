@@ -47,7 +47,15 @@ export const ScenePickerLanding: React.FC<ScenePickerLandingProps> = ({
               <Camera className="h-5 w-5 stroke-[2.3]" />
             </div>
             <div>
-              <h1 className="text-lg font-semibold tracking-tight text-white">PuraLens</h1>
+              <div className="flex items-center gap-2">
+                <h1 className="text-lg font-semibold tracking-tight text-white">PuraLens</h1>
+                <span
+                  title={`Build ${__BUILD_TIME__}`}
+                  className="rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300 ring-1 ring-white/15"
+                >
+                  v{__APP_VERSION__} • {__BUILD_COMMIT__}
+                </span>
+              </div>
               <p className="text-[11px] font-medium tracking-wide text-zinc-400 uppercase">
                 AI Assist Camera • On-Device
               </p>
