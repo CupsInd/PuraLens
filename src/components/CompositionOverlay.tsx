@@ -7,13 +7,17 @@ import {
   CheckCircle2,
   Compass,
   Wand2,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import { CompositionGuidance, FoodAngleMode } from '../ai/compositionEngine';
+import { Point2D } from '../ai/lightAnalyzer';
 import { SCENE_PRESETS, SceneId } from '../ai/scenePresets';
 import { OrientationPermissionState } from '../camera/useDeviceOrientation';
 import {
   mapVideoBoxToViewport,
   mapVideoPointToViewport,
+  mapViewportPointToVideo,
   VideoViewportMetrics,
 } from '../camera/viewportMapping';
 
@@ -29,6 +33,8 @@ interface CompositionOverlayProps {
   orientationPermission: OrientationPermissionState;
   onRequestOrientation: () => void;
   videoMetrics: VideoViewportMetrics | null;
+  onLockLightSource?: (videoPoint: Point2D) => void;
+  onUnlockLightSource?: () => void;
 }
 
 const FOOD_ANGLE_OPTIONS: { id: FoodAngleMode; label: string }[] = [
@@ -53,9 +59,12 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
   orientationPermission,
   onRequestOrientation,
   videoMetrics,
+  onLockLightSource,
+  onUnlockLightSource,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState({ width: 390, height: 844 });
+  const [tapRipple, setTapRipple] = useState<{ x: number; y: number; id: number } | null>(null);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -177,8 +186,53 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
         ? 'bg-amber-400 text-zinc-950'
         : 'bg-white/15 text-zinc-200';
 
+  const canTapLockLight =
+    Boolean(onLockLightSource) &&
+    (effectiveSceneId === 'light_rays' || effectiveSceneId === 'silhouette');
+
+  const handleViewfinderTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!canTapLockLight || !onLockLightSource || !containerRef.current) return;
+    const rect = containerRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const nx = (e.clientX - rect.left) / rect.width;
+    const ny = (e.clientY - rect.top) / rect.height;
+    if (nx < 0 || nx > 1 || ny < 0 || ny > 1) return;
+
+    const rippleId = Date.now();
+    setTapRipple({ x: nx * 100, y: ny * 100, id: rippleId });
+    setTimeout(() => {
+      setTapRipple((prev) => (prev && prev.id === rippleId ? null : prev));
+    }, 650);
+
+    const videoPoint = mapViewportPointToVideo({ x: nx, y: ny }, videoMetrics);
+    onLockLightSource(videoPoint);
+  };
+
   return (
     <div ref={containerRef} className="pointer-events-none absolute inset-0 overflow-hidden">
+      {/* Tap-to-Lock Light Source Layer (sits behind top/bottom controls so buttons stay unobstructed) */}
+      {canTapLockLight && (
+        <div
+          onClick={handleViewfinderTap}
+          role="button"
+          tabIndex={-1}
+          aria-label="Ketuk untuk mengunci sumber cahaya"
+          className="pointer-events-auto absolute inset-0 z-0 cursor-crosshair"
+        />
+      )}
+
+      {/* Brief Ripple Feedback at Tap Point */}
+      {tapRipple && (
+        <div
+          key={tapRipple.id}
+          className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2"
+          style={{ left: `${tapRipple.x}%`, top: `${tapRipple.y}%` }}
+        >
+          <span className="block h-14 w-14 animate-ping rounded-full border-2 border-amber-300/80" />
+        </div>
+      )}
+
       {/* Subtle Emerald Viewfinder Lock Frame when AI Composition is Aligned */}
       {aiEnabled && guidance?.isAligned && (
         <div className="pointer-events-none absolute inset-2.5 rounded-3xl border border-emerald-400/45 shadow-[inset_0_0_24px_rgba(52,211,153,0.18)] transition-opacity duration-200" />
@@ -379,28 +433,43 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
           {/* Sun / Brightest Light Source Lock Marker */}
           {mappedLight && (
             <div
-              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-100 ease-out"
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-75 ease-out"
               style={{
                 left: `${clamp01(mappedLight.x) * 100}%`,
                 top: `${clamp01(mappedLight.y) * 100}%`,
               }}
             >
               <div
-                className={`relative flex h-11 w-11 items-center justify-center rounded-full border-2 shadow-lg ${
-                  guidance.isAligned && !guidance.hasSubject
-                    ? 'border-emerald-400 bg-emerald-400/15 shadow-emerald-400/30'
-                    : 'border-amber-400/90 bg-amber-400/15 shadow-amber-400/25'
+                className={`relative flex h-12 w-12 items-center justify-center rounded-full border-2 shadow-lg ${
+                  guidance.isLightLocked
+                    ? guidance.isAligned && !guidance.hasSubject
+                      ? 'border-emerald-400 bg-emerald-400/20 shadow-emerald-400/40'
+                      : 'border-amber-300 bg-amber-400/25 shadow-amber-400/45'
+                    : guidance.isAligned && !guidance.hasSubject
+                      ? 'border-emerald-400 bg-emerald-400/15 shadow-emerald-400/30'
+                      : 'border-amber-400/85 bg-amber-400/15 shadow-amber-400/25'
                 }`}
               >
-                <span className="absolute inset-0 animate-ping rounded-full border border-amber-300/40" />
+                {!guidance.isLightLocked && (
+                  <span className="absolute inset-0 animate-ping rounded-full border border-amber-300/40" />
+                )}
                 <SunMedium
                   className={`h-4 w-4 ${
-                    guidance.isAligned && !guidance.hasSubject ? 'text-emerald-300' : 'text-amber-300'
+                    guidance.isAligned && !guidance.hasSubject ? 'text-emerald-300' : 'text-amber-200'
                   }`}
                 />
+                {guidance.isLightLocked && (
+                  <span className="absolute -right-1 -top-1 flex h-4 w-4 items-center justify-center rounded-full bg-amber-400 text-zinc-950 shadow">
+                    <Lock className="h-2.5 w-2.5 stroke-[2.8]" />
+                  </span>
+                )}
               </div>
-              <span className="mt-1 block text-center text-[9px] font-bold tracking-wider text-amber-200 uppercase drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
-                Cahaya
+              <span
+                className={`mt-1 block text-center text-[9px] font-bold tracking-wider uppercase drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)] ${
+                  guidance.isLightLocked ? 'text-amber-300' : 'text-amber-200'
+                }`}
+              >
+                {guidance.isLightLocked ? 'Pin Lock' : 'Cahaya'}
               </span>
             </div>
           )}
@@ -633,6 +702,17 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
                   </button>
                 )}
 
+              {guidance.isLightLocked && onUnlockLightSource && (
+                <button
+                  type="button"
+                  onClick={onUnlockLightSource}
+                  className="inline-flex items-center gap-1 rounded-full border border-amber-400/60 bg-amber-400/20 px-2.5 py-0.5 text-[10px] font-semibold text-amber-200 backdrop-blur-md active:scale-95"
+                >
+                  <Unlock className="h-3 w-3" />
+                  Lepas Pin
+                </button>
+              )}
+
               {guidance.telemetry?.map((chip) => (
                 <span
                   key={chip.label}
@@ -650,13 +730,18 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
               ))}
             </div>
 
-            {/* Concise Secondary Tip (only shown when explicitly relevant) */}
-            {guidance.secondaryTip && (
+            {/* Concise Secondary Tip (or Tap-to-Pin Hint in Light Rays mode) */}
+            {guidance.secondaryTip ? (
               <div className="flex max-w-[min(90vw,340px)] items-center gap-1.5 rounded-full bg-black/55 px-3 py-1 text-[10px] text-zinc-200 backdrop-blur-md">
                 <SunMedium className="h-3 w-3 shrink-0 text-amber-300" />
                 <span className="truncate">{guidance.secondaryTip}</span>
               </div>
-            )}
+            ) : canTapLockLight && !guidance.isLightLocked ? (
+              <div className="flex max-w-[min(90vw,340px)] items-center gap-1.5 rounded-full bg-black/50 px-3 py-1 text-[10px] text-amber-200/90 backdrop-blur-md">
+                <Lock className="h-3 w-3 shrink-0 text-amber-300" />
+                <span>Tap titik cahaya di layar untuk pin &amp; lacak otomatis</span>
+              </div>
+            ) : null}
           </>
         )}
 

@@ -88,6 +88,10 @@ export interface CompositionGuidance {
   faceCount?: number;
   /** True if any face in a multi-face portrait is dangerously close to a frame edge */
   hasEdgeClippedFace?: boolean;
+  /** True when user tapped to pin/lock the light source and AI is tracking it */
+  isLightLocked?: boolean;
+  /** 0..1 tracking confidence for the locked light source */
+  lightLockConfidence?: number;
 }
 
 export interface SmoothingState {
@@ -398,6 +402,7 @@ export function computeCompositionGuidance(params: {
   foodAngleMode?: FoodAngleMode;
   orientation?: OrientationInput;
   autoScene?: AutoSceneDetection;
+  lockedLight?: { point: Point2D; confidence: number } | null;
 }): CompositionGuidance {
   const {
     subjects,
@@ -407,6 +412,7 @@ export function computeCompositionGuidance(params: {
     smoothing,
     foodAngleMode = '45deg',
     orientation,
+    lockedLight,
   } = params;
 
   const isAutoMode = sceneId === 'auto';
@@ -431,17 +437,24 @@ export function computeCompositionGuidance(params: {
         : undefined;
   const horizonRollDeg = orientation?.available ? Math.round(orientation.gamma) : undefined;
 
+  const isLightLocked =
+    Boolean(lockedLight) && (activeScene === 'light_rays' || activeScene === 'silhouette');
+  const lightLockConfidence = isLightLocked ? lockedLight!.confidence : undefined;
+
   const smoothedLightPoint =
     activeScene === 'silhouette' || activeScene === 'light_rays'
-      ? smoothing
-        ? emaPoint(smoothing.lightPoint, light.brightestPoint, 0.28)
-        : light.brightestPoint
+      ? isLightLocked
+        ? lockedLight!.point
+        : smoothing
+          ? emaPoint(smoothing.lightPoint, light.brightestPoint, 0.28)
+          : light.brightestPoint
       : undefined;
 
   if (smoothing && smoothedLightPoint) {
     smoothing.lightPoint = smoothedLightPoint;
   }
 
+  const effectiveHasStrongLight = isLightLocked ? true : light.hasStrongLightSource;
   const gapScore = light.gapScore ?? 0;
   const contrastPct = Math.round(light.contrastScore * 100);
 
@@ -449,7 +462,7 @@ export function computeCompositionGuidance(params: {
   if (!primary) {
     // Dedicated AI Canopy / Landscape Light-Rays Guidance (works on trees, windows, architecture!)
     if (activeScene === 'light_rays' && smoothedLightPoint) {
-      if (!light.hasStrongLightSource) {
+      if (!effectiveHasStrongLight) {
         const lowScore = Math.round(light.contrastScore * 35);
         return {
           hasSubject: false,
@@ -462,7 +475,7 @@ export function computeCompositionGuidance(params: {
           distance: 0,
           isAligned: false,
           score: lowScore,
-          instruction: 'Cari sumber cahaya kuat (celah daun / jendela)',
+          instruction: 'Cari sumber cahaya kuat atau tap titik cahaya',
           zoomSuggestion: { action: 'ideal', label: 'Siap' },
           lightPoint: smoothedLightPoint,
           angleGuidance,
@@ -474,31 +487,34 @@ export function computeCompositionGuidance(params: {
           autoScene,
           effectiveSceneId: activeScene,
           recommendedAngle,
+          isLightLocked,
+          lightLockConfidence,
         };
       }
 
-      // Guide sun/sky peak into an ideal upper diagonal corner for dramatic crepuscular shafts
+      // Guide sun/sky peak (or user-locked light source) into an ideal upper diagonal corner
       const lightTarget: Point2D =
         smoothedLightPoint.x >= 0.5 ? { x: 0.76, y: 0.17 } : { x: 0.24, y: 0.17 };
       const ldx = lightTarget.x - smoothedLightPoint.x;
       const ldy = lightTarget.y - smoothedLightPoint.y;
       const ldist = Math.hypot(ldx, ldy);
 
-      const inUpperZone = smoothedLightPoint.y <= 0.36;
+      const inUpperZone = smoothedLightPoint.y <= 0.38;
       const offCenter = smoothedLightPoint.x <= 0.39 || smoothedLightPoint.x >= 0.61;
       const posOk = (inUpperZone && offCenter) || ldist <= 0.16;
-      const contrastOk = light.contrastScore >= 0.35;
+      const contrastOk = isLightLocked ? light.contrastScore >= 0.22 : light.contrastScore >= 0.35;
       const isAligned = posOk && contrastOk;
 
       const posPts = Math.max(0, 1 - ldist / 0.48) * 45;
       const contrastPts = Math.min(1, light.contrastScore / 0.7) * 30;
-      const gapPts = Math.min(1, (gapScore + 0.12) / 0.58) * 25;
+      const gapPts = Math.min(1, (gapScore + (isLightLocked ? 0.2 : 0.12)) / 0.58) * 25;
       const score = Math.round(Math.min(100, posPts + contrastPts + gapPts));
 
       let instruction: string;
       if (isAligned) {
-        instruction =
-          gapScore >= 0.28
+        instruction = isLightLocked
+          ? 'Cahaya Terkunci & Sudut Sinar Pas! Jepret'
+          : gapScore >= 0.28
             ? 'Sela Daun & Sudut Sinar Pas! Jepret'
             : 'Sudut Cahaya Dramatis Pas! Jepret';
       } else if (!inUpperZone) {
@@ -519,9 +535,35 @@ export function computeCompositionGuidance(params: {
       }
 
       const gapLabel = gapScore >= 0.42 ? 'Tajam' : gapScore >= 0.2 ? 'Cukup' : 'Lebar';
+      const telemetry: TelemetryChip[] = [];
+      if (isLightLocked) {
+        const trackingOk = (lightLockConfidence ?? 0) >= 0.4;
+        telemetry.push({
+          label: 'Pin',
+          value: trackingOk ? 'Terkunci' : 'Menahan',
+          status: trackingOk ? 'good' : 'warn',
+        });
+      } else {
+        telemetry.push({
+          label: 'Sela',
+          value: gapLabel,
+          status: gapScore >= 0.28 ? 'good' : 'neutral',
+        });
+      }
+      telemetry.push({
+        label: 'Kontras',
+        value: `${contrastPct}%`,
+        status: contrastOk ? 'good' : 'warn',
+      });
+      telemetry.push({
+        label: 'Sumber',
+        value: describeLightZone(smoothedLightPoint),
+        status: posOk ? 'good' : 'warn',
+      });
+
       return {
         hasSubject: false,
-        subjectLabel: 'Sela Cahaya',
+        subjectLabel: isLightLocked ? 'Cahaya Terkunci' : 'Sela Cahaya',
         subjectAnchor: smoothedLightPoint,
         targetPoint: lightTarget,
         subjectBox: null,
@@ -535,19 +577,13 @@ export function computeCompositionGuidance(params: {
         lightPoint: smoothedLightPoint,
         lightTargetPoint: lightTarget,
         angleGuidance,
-        telemetry: [
-          { label: 'Sela', value: gapLabel, status: gapScore >= 0.28 ? 'good' : 'neutral' },
-          { label: 'Kontras', value: `${contrastPct}%`, status: contrastOk ? 'good' : 'warn' },
-          {
-            label: 'Sumber',
-            value: describeLightZone(smoothedLightPoint),
-            status: posOk ? 'good' : 'warn',
-          },
-        ],
+        telemetry,
         horizonRollDeg,
         autoScene,
         effectiveSceneId: activeScene,
         recommendedAngle,
+        isLightLocked,
+        lightLockConfidence,
       };
     }
 
@@ -963,12 +999,20 @@ export function computeCompositionGuidance(params: {
   }
 
   if (activeScene === 'light_rays') {
+    if (isLightLocked) {
+      const trackingOk = (lightLockConfidence ?? 0) >= 0.4;
+      telemetry.push({
+        label: 'Pin',
+        value: trackingOk ? 'Terkunci' : 'Menahan',
+        status: trackingOk ? 'good' : 'warn',
+      });
+    }
     telemetry.push({
       label: 'Kontras',
       value: `${contrastPct}%`,
       status: light.contrastScore >= 0.35 ? 'good' : 'warn',
     });
-    if (gapScore >= 0.2) {
+    if (!isLightLocked && gapScore >= 0.2) {
       telemetry.push({
         label: 'Sela',
         value: gapScore >= 0.42 ? 'Tajam' : 'Cukup',
@@ -1013,6 +1057,8 @@ export function computeCompositionGuidance(params: {
     faceBoxes: faceBoxes.length > 0 ? faceBoxes : undefined,
     faceCount,
     hasEdgeClippedFace,
+    isLightLocked,
+    lightLockConfidence,
   };
 }
 

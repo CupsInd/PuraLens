@@ -79,3 +79,78 @@ export function mapVideoBoxToViewport(
     height: Math.max(0, maxY - minY),
   };
 }
+
+/**
+ * Exact inverse of mapVideoPointToViewport: maps a normalized viewport tap (0..1)
+ * back into raw video frame normalized coordinates (0..1).
+ */
+export function mapViewportPointToVideo(
+  viewportPoint: Point2D,
+  metrics: VideoViewportMetrics | null
+): Point2D {
+  if (
+    !metrics ||
+    metrics.videoWidth <= 0 ||
+    metrics.videoHeight <= 0 ||
+    metrics.viewportWidth <= 0 ||
+    metrics.viewportHeight <= 0
+  ) {
+    return {
+      x: Math.min(0.98, Math.max(0.02, viewportPoint.x)),
+      y: Math.min(0.98, Math.max(0.02, viewportPoint.y)),
+    };
+  }
+
+  const { videoWidth: vw, videoHeight: vh, viewportWidth: cw, viewportHeight: ch } = metrics;
+  const coverScale = Math.max(cw / vw, ch / vh);
+  const dispW = vw * coverScale;
+  const dispH = vh * coverScale;
+  const offsetX = (cw - dispW) / 2;
+  const offsetY = (ch - dispH) / 2;
+
+  const zoom = Math.max(1, metrics.digitalZoom);
+  const mirrorX = metrics.mirrored ? -1 : 1;
+
+  const px = viewportPoint.x * cw;
+  const py = viewportPoint.y * ch;
+
+  const px0 = cw / 2 + (px - cw / 2) / (zoom * mirrorX);
+  const py0 = ch / 2 + (py - ch / 2) / zoom;
+
+  const vx = (px0 - offsetX) / dispW;
+  const vy = (py0 - offsetY) / dispH;
+
+  return {
+    x: Math.min(0.98, Math.max(0.02, vx)),
+    y: Math.min(0.98, Math.max(0.02, vy)),
+  };
+}
+
+/**
+ * Maps a raw video normalized coordinate (0..1) into the captured canvas coordinate space
+ * (accounting for digital zoom crop and front-camera horizontal mirror done in captureFrame).
+ */
+export function mapVideoPointToCapturedFrame(
+  videoPoint: Point2D,
+  metrics: VideoViewportMetrics | null
+): Point2D {
+  if (!metrics) {
+    return {
+      x: Math.min(0.96, Math.max(0.04, videoPoint.x)),
+      y: Math.min(0.96, Math.max(0.04, videoPoint.y)),
+    };
+  }
+
+  const zoom = Math.max(1, metrics.digitalZoom);
+  const cropStart = (1 - 1 / zoom) / 2;
+  let cx = (videoPoint.x - cropStart) * zoom;
+  const cy = (videoPoint.y - cropStart) * zoom;
+  if (metrics.mirrored) {
+    cx = 1 - cx;
+  }
+
+  return {
+    x: Math.min(0.96, Math.max(0.04, cx)),
+    y: Math.min(0.96, Math.max(0.04, cy)),
+  };
+}

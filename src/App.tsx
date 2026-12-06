@@ -14,12 +14,22 @@ import {
   createSmoothingState,
   FoodAngleMode,
 } from './ai/compositionEngine';
-import { analyzeLightFromSource, Point2D } from './ai/lightAnalyzer';
+import {
+  analyzeLightFromPixels,
+  initializeLightLockFromPixels,
+  LockedLightTrackerState,
+  Point2D,
+  sampleSourcePixels,
+  trackLockedLightFromPixels,
+} from './ai/lightAnalyzer';
 import { ConcreteSceneId, SCENE_PRESETS, SceneId } from './ai/scenePresets';
 import { sharedVisionEngine, VisionEngineStatus } from './ai/visionEngine';
 import { CapturedFrame, useCamera } from './camera/useCamera';
 import { useDeviceOrientation } from './camera/useDeviceOrientation';
-import { VideoViewportMetrics } from './camera/viewportMapping';
+import {
+  mapVideoPointToCapturedFrame,
+  VideoViewportMetrics,
+} from './camera/viewportMapping';
 import { CameraControls } from './components/CameraControls';
 import { CameraViewfinder } from './components/CameraViewfinder';
 import { CompositionOverlay } from './components/CompositionOverlay';
@@ -63,6 +73,8 @@ export default function App() {
 
   const smoothingRef = useRef(createSmoothingState());
   const autoSceneTrackerRef = useRef(createAutoSceneTracker());
+  const lockedLightRef = useRef<LockedLightTrackerState | null>(null);
+  const pendingLightTapRef = useRef<Point2D | null>(null);
   const wasAlignedRef = useRef(false);
   const camera = useCamera();
   const orientation = useDeviceOrientation();
@@ -92,16 +104,54 @@ export default function App() {
 
   const handleBackToPicker = useCallback(() => {
     camera.stopCamera();
+    lockedLightRef.current = null;
+    pendingLightTapRef.current = null;
     setGuidance(null);
     setScreen('picker');
   }, [camera]);
 
-  // Reset smoothing & auto-scene tracker when scene changes
+  // Reset smoothing, auto-scene tracker & pinned light lock when scene changes
   const handleSelectScene = useCallback((next: SceneId) => {
     setSceneId(next);
     smoothingRef.current = createSmoothingState();
     autoSceneTrackerRef.current = createAutoSceneTracker();
+    lockedLightRef.current = null;
+    pendingLightTapRef.current = null;
     wasAlignedRef.current = false;
+  }, []);
+
+  // User taps on live viewfinder to pin/lock a light source for AI tracking & guidance
+  const handleLockLightSource = useCallback(
+    (videoPoint: Point2D) => {
+      pendingLightTapRef.current = videoPoint;
+      const video = camera.videoRef.current;
+      if (video && video.readyState >= 2 && video.videoWidth > 0) {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        const sampleScale = 72 / Math.max(vw, vh);
+        const sw = Math.max(24, Math.round(vw * sampleScale));
+        const sh = Math.max(24, Math.round(vh * sampleScale));
+        const sample = sampleSourcePixels(video, sw, sh);
+        if (sample) {
+          lockedLightRef.current = initializeLightLockFromPixels(
+            sample.data,
+            sample.width,
+            sample.height,
+            videoPoint
+          );
+          pendingLightTapRef.current = null;
+        }
+      }
+      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+        navigator.vibrate(12);
+      }
+    },
+    [camera.videoRef]
+  );
+
+  const handleUnlockLightSource = useCallback(() => {
+    lockedLightRef.current = null;
+    pendingLightTapRef.current = null;
   }, []);
 
   // Real-time AI Composition, Light & Angle Analysis Loop (~10 FPS throttled)
@@ -149,11 +199,41 @@ export default function App() {
         );
       }
 
-      // Aspect-matched downsampling so portrait & landscape frames analyze light cleanly
+      // Single aspect-matched pixel readback shared by light analysis & locked-light tracker
       const sampleScale = 72 / Math.max(vw, vh);
       const sw = Math.max(24, Math.round(vw * sampleScale));
       const sh = Math.max(24, Math.round(vh * sampleScale));
-      const light = analyzeLightFromSource(video, sw, sh);
+      const sample = sampleSourcePixels(video, sw, sh);
+      const light = sample
+        ? analyzeLightFromPixels(sample.data, sample.width, sample.height)
+        : {
+            brightestPoint: { x: 0.5, y: 0.2 },
+            averageLuminance: 0.5,
+            peakLuminance: 0.5,
+            contrastScore: 0,
+            hasStrongLightSource: false,
+            gapScore: 0,
+          };
+
+      // Update or initialize AI visual lock on user-pinned light source
+      if (sample) {
+        if (pendingLightTapRef.current) {
+          lockedLightRef.current = initializeLightLockFromPixels(
+            sample.data,
+            sample.width,
+            sample.height,
+            pendingLightTapRef.current
+          );
+          pendingLightTapRef.current = null;
+        } else if (lockedLightRef.current) {
+          lockedLightRef.current = trackLockedLightFromPixels(
+            sample.data,
+            sample.width,
+            sample.height,
+            lockedLightRef.current
+          );
+        }
+      }
 
       const subjects =
         aiStatus === 'ready'
@@ -172,6 +252,13 @@ export default function App() {
             )
           : undefined;
 
+      const activeLockedLight = lockedLightRef.current
+        ? {
+            point: lockedLightRef.current.point,
+            confidence: lockedLightRef.current.confidence,
+          }
+        : null;
+
       const nextGuidance = computeCompositionGuidance({
         subjects,
         sceneId,
@@ -181,6 +268,7 @@ export default function App() {
         foodAngleMode,
         orientation: orientationRef.current,
         autoScene: stabilizedAutoScene,
+        lockedLight: activeLockedLight,
       });
 
       // Subtle tactile feedback when AI composition locks in
@@ -268,6 +356,13 @@ export default function App() {
       const defaultIntensity = SCENE_PRESETS[resolvedScene].defaultIntensity;
       const score = guidance?.score ?? 0;
 
+      // Carry over the user's live-pinned & tracked light source into the captured photo edit
+      const pinnedLightForCapture =
+        lockedLightRef.current &&
+        (resolvedScene === 'light_rays' || resolvedScene === 'silhouette')
+          ? mapVideoPointToCapturedFrame(lockedLightRef.current.point, videoMetrics)
+          : null;
+
       // Immediately open preview modal in "Memoles AI Edit..." state
       setCaptured({
         frame,
@@ -280,7 +375,7 @@ export default function App() {
         intensity: defaultIntensity,
         aiRefineEnabled: true,
         appliedRefinements: [],
-        lightSource: null,
+        lightSource: pinnedLightForCapture,
         editedDataUrl: null,
         editedBlob: null,
         usedSubjectMask: false,
@@ -295,11 +390,28 @@ export default function App() {
           : null;
 
       setCaptured((prev) => (prev ? { ...prev, subjectMask: mask } : prev));
-      await runAutoEdit(frame, sceneId, resolvedScene, defaultIntensity, mask, null, true);
+      await runAutoEdit(
+        frame,
+        sceneId,
+        resolvedScene,
+        defaultIntensity,
+        mask,
+        pinnedLightForCapture,
+        true
+      );
     } finally {
       setIsCapturing(false);
     }
-  }, [camera, guidance?.autoScene?.label, guidance?.effectiveSceneId, guidance?.score, isCapturing, runAutoEdit, sceneId]);
+  }, [
+    camera,
+    guidance?.autoScene?.label,
+    guidance?.effectiveSceneId,
+    guidance?.score,
+    isCapturing,
+    runAutoEdit,
+    sceneId,
+    videoMetrics,
+  ]);
 
   const handleChangePreviewScene = useCallback(
     async (nextScene: SceneId) => {
@@ -425,6 +537,8 @@ export default function App() {
         orientationPermission={orientation.permission}
         onRequestOrientation={() => void orientation.requestPermission()}
         videoMetrics={videoMetrics}
+        onLockLightSource={handleLockLightSource}
+        onUnlockLightSource={handleUnlockLightSource}
       />
 
       <CameraControls
@@ -442,7 +556,11 @@ export default function App() {
         isAligned={guidance?.isAligned ?? false}
         isCapturing={isCapturing}
         onCapture={() => void handleCapture()}
-        onFlipCamera={() => void camera.toggleFacingMode()}
+        onFlipCamera={() => {
+          lockedLightRef.current = null;
+          pendingLightTapRef.current = null;
+          void camera.toggleFacingMode();
+        }}
         onBackToPicker={handleBackToPicker}
         lastPhotoUrl={captured?.editedDataUrl ?? captured?.frame.originalDataUrl ?? null}
         onOpenLastPhoto={() => {

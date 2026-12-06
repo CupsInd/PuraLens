@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { analyzeLightFromPixels } from '../lightAnalyzer';
+import {
+  analyzeLightFromPixels,
+  initializeLightLockFromPixels,
+  trackLockedLightFromPixels,
+} from '../lightAnalyzer';
+import {
+  mapVideoPointToViewport,
+  mapViewportPointToVideo,
+  VideoViewportMetrics,
+} from '../../camera/viewportMapping';
 
 describe('lightAnalyzer', () => {
   it('locates brightest highlight cluster in top-right quadrant', () => {
@@ -90,5 +99,67 @@ describe('lightAnalyzer', () => {
     expect(res.brightestPoint.x).toBeGreaterThan(0.68);
     expect(res.brightestPoint.y).toBeLessThan(0.28);
     expect(res.gapScore ?? 0).toBeGreaterThan(0.15);
+  });
+
+  it('pins a user-tapped light source and tracks it smoothly when the camera pans', () => {
+    const w = 48;
+    const h = 48;
+
+    const makeFrame = (spotX: number, spotY: number) => {
+      const data = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < w * h; i++) {
+        data[i * 4] = 20;
+        data[i * 4 + 1] = 24;
+        data[i * 4 + 2] = 20;
+        data[i * 4 + 3] = 255;
+      }
+      // Draw bright light cluster around (spotX, spotY)
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const x = spotX + dx;
+          const y = spotY + dy;
+          if (x < 0 || x >= w || y < 0 || y >= h) continue;
+          const idx = (y * w + x) * 4;
+          const falloff = Math.max(0.5, 1 - Math.hypot(dx, dy) * 0.2);
+          data[idx] = Math.round(255 * falloff);
+          data[idx + 1] = Math.round(248 * falloff);
+          data[idx + 2] = Math.round(230 * falloff);
+        }
+      }
+      return data;
+    };
+
+    // User taps near (16, 14) on frame 1 (slightly off by 1px)
+    const frame1 = makeFrame(16, 14);
+    let state = initializeLightLockFromPixels(frame1, w, h, { x: 17 / w, y: 15 / h });
+    expect(state.point.x).toBeCloseTo(16.5 / w, 1);
+    expect(state.point.y).toBeCloseTo(14.5 / h, 1);
+    expect(state.confidence).toBe(1);
+
+    // Camera pans so the pinned light shifts to (20, 17) over 2 frames
+    const frame2 = makeFrame(18, 16);
+    state = trackLockedLightFromPixels(frame2, w, h, state);
+    const frame3 = makeFrame(20, 17);
+    state = trackLockedLightFromPixels(frame3, w, h, state);
+
+    expect(state.confidence).toBeGreaterThan(0.5);
+    expect(state.point.x).toBeGreaterThan(17.5 / w);
+    expect(state.point.y).toBeGreaterThan(15.2 / h);
+  });
+
+  it('round-trips viewport tap coordinates accurately under object-cover and digital zoom', () => {
+    const metrics: VideoViewportMetrics = {
+      videoWidth: 1920,
+      videoHeight: 1080,
+      viewportWidth: 390,
+      viewportHeight: 844,
+      digitalZoom: 1.5,
+      mirrored: false,
+    };
+    const tap = { x: 0.72, y: 0.24 };
+    const vid = mapViewportPointToVideo(tap, metrics);
+    const back = mapVideoPointToViewport(vid, metrics);
+    expect(back.x).toBeCloseTo(tap.x, 4);
+    expect(back.y).toBeCloseTo(tap.y, 4);
   });
 });
