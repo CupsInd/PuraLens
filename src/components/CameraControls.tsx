@@ -136,17 +136,21 @@ export const CameraControls: React.FC<CameraControlsProps> = ({
         <div className="flex items-center justify-center gap-1.5 overflow-x-auto py-0.5">
           {SCENE_LIST.map((scene) => {
             const active = scene.id === sceneId;
+            const isAuto = scene.id === 'auto';
             return (
               <button
                 key={scene.id}
                 type="button"
                 onClick={() => onSelectScene(scene.id)}
-                className={`whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold tracking-wide transition ${
+                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold tracking-wide transition ${
                   active
-                    ? 'bg-white text-zinc-950 shadow'
+                    ? isAuto
+                      ? 'bg-gradient-to-r from-violet-400 to-amber-300 text-zinc-950 shadow'
+                      : 'bg-white text-zinc-950 shadow'
                     : 'bg-white/10 text-zinc-300 hover:bg-white/15'
                 }`}
               >
+                {isAuto && <Sparkles className="h-3 w-3" />}
                 {scene.shortName}
               </button>
             );

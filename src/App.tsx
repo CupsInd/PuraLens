@@ -4,13 +4,18 @@ import {
   SubjectMaskData,
 } from './ai/autoEditor';
 import {
+  createAutoSceneTracker,
+  detectAutoScene,
+  updateAutoSceneTracker,
+} from './ai/autoSceneDetector';
+import {
   CompositionGuidance,
   computeCompositionGuidance,
   createSmoothingState,
   FoodAngleMode,
 } from './ai/compositionEngine';
 import { analyzeLightFromSource, Point2D } from './ai/lightAnalyzer';
-import { SCENE_PRESETS, SceneId } from './ai/scenePresets';
+import { ConcreteSceneId, SCENE_PRESETS, SceneId } from './ai/scenePresets';
 import { sharedVisionEngine, VisionEngineStatus } from './ai/visionEngine';
 import { CapturedFrame, useCamera } from './camera/useCamera';
 import { useDeviceOrientation } from './camera/useDeviceOrientation';
@@ -28,7 +33,12 @@ interface CapturedSession {
   subjectMask: SubjectMaskData | null;
   compositionScore: number;
   editSceneId: SceneId;
+  resolvedSceneId: ConcreteSceneId;
+  autoDetectedSceneId: ConcreteSceneId;
+  autoSceneLabel?: string;
   intensity: number;
+  aiRefineEnabled: boolean;
+  appliedRefinements: string[];
   lightSource: Point2D | null;
   editedDataUrl: string | null;
   editedBlob: Blob | null;
@@ -38,7 +48,7 @@ interface CapturedSession {
 
 export default function App() {
   const [screen, setScreen] = useState<AppScreen>('picker');
-  const [sceneId, setSceneId] = useState<SceneId>('portrait');
+  const [sceneId, setSceneId] = useState<SceneId>('auto');
   const [foodAngleMode, setFoodAngleMode] = useState<FoodAngleMode>('45deg');
   const [aiEnabled, setAiEnabled] = useState(true);
   const [showGrid, setShowGrid] = useState(true);
@@ -52,6 +62,7 @@ export default function App() {
   const [showPreviewModal, setShowPreviewModal] = useState(false);
 
   const smoothingRef = useRef(createSmoothingState());
+  const autoSceneTrackerRef = useRef(createAutoSceneTracker());
   const wasAlignedRef = useRef(false);
   const camera = useCamera();
   const orientation = useDeviceOrientation();
@@ -85,10 +96,11 @@ export default function App() {
     setScreen('picker');
   }, [camera]);
 
-  // Reset smoothing when scene changes
+  // Reset smoothing & auto-scene tracker when scene changes
   const handleSelectScene = useCallback((next: SceneId) => {
     setSceneId(next);
     smoothingRef.current = createSmoothingState();
+    autoSceneTrackerRef.current = createAutoSceneTracker();
     wasAlignedRef.current = false;
   }, []);
 
@@ -148,6 +160,18 @@ export default function App() {
           ? sharedVisionEngine.detectVideoFrame(video, performance.now())
           : [];
 
+      const stabilizedAutoScene =
+        sceneId === 'auto'
+          ? updateAutoSceneTracker(
+              autoSceneTrackerRef.current,
+              detectAutoScene({
+                subjects,
+                light,
+                orientation: orientationRef.current,
+              })
+            )
+          : undefined;
+
       const nextGuidance = computeCompositionGuidance({
         subjects,
         sceneId,
@@ -156,6 +180,7 @@ export default function App() {
         smoothing: smoothingRef.current,
         foodAngleMode,
         orientation: orientationRef.current,
+        autoScene: stabilizedAutoScene,
       });
 
       // Subtle tactile feedback when AI composition locks in
@@ -185,28 +210,34 @@ export default function App() {
     showPreviewModal,
   ]);
 
-  // Run Auto AI Post-Capture Edit whenever captured frame, editSceneId, intensity, or lightSource changes
+  // Run Auto AI Post-Capture Edit whenever captured frame, editSceneId, intensity, lightSource, or AI Refine changes
   const runAutoEdit = useCallback(
     async (
       frame: CapturedFrame,
       targetScene: SceneId,
+      resolvedScene: ConcreteSceneId,
       intensity: number,
       mask: SubjectMaskData | null,
-      customLightSource?: Point2D | null
+      customLightSource?: Point2D | null,
+      aiRefineEnabled = true
     ) => {
       setCaptured((prev) => (prev ? { ...prev, isProcessing: true } : prev));
       try {
         const result = await applyAutoSceneEdit({
           sourceCanvas: frame.canvas,
           sceneId: targetScene,
+          resolvedSceneId: resolvedScene,
           intensityPercent: intensity,
           subjectMask: mask,
           customLightSource,
+          aiRefineEnabled,
         });
         setCaptured((prev) =>
           prev
             ? {
                 ...prev,
+                resolvedSceneId: result.resolvedSceneId,
+                appliedRefinements: result.appliedRefinements,
                 lightSource: result.lightSource,
                 editedDataUrl: result.editedDataUrl,
                 editedBlob: result.editedBlob,
@@ -223,7 +254,7 @@ export default function App() {
     []
   );
 
-  // Capture photo -> run AI Subject Segmentation -> auto-apply selected scene edit
+  // Capture photo -> run AI Subject Segmentation (when needed) -> auto-apply scene edit + AI Refine Poles
   const handleCapture = useCallback(async () => {
     if (isCapturing) return;
     setIsCapturing(true);
@@ -232,16 +263,23 @@ export default function App() {
       const frame = camera.captureFrame();
       if (!frame) return;
 
-      const defaultIntensity = SCENE_PRESETS[sceneId].defaultIntensity;
+      const resolvedScene: ConcreteSceneId =
+        sceneId === 'auto' ? (guidance?.effectiveSceneId ?? 'portrait') : sceneId;
+      const defaultIntensity = SCENE_PRESETS[resolvedScene].defaultIntensity;
       const score = guidance?.score ?? 0;
 
-      // Immediately open preview modal in "Menerapkan AI Edit..." state
+      // Immediately open preview modal in "Memoles AI Edit..." state
       setCaptured({
         frame,
         subjectMask: null,
         compositionScore: score,
         editSceneId: sceneId,
+        resolvedSceneId: resolvedScene,
+        autoDetectedSceneId: resolvedScene,
+        autoSceneLabel: guidance?.autoScene?.label,
         intensity: defaultIntensity,
+        aiRefineEnabled: true,
+        appliedRefinements: [],
         lightSource: null,
         editedDataUrl: null,
         editedBlob: null,
@@ -250,29 +288,39 @@ export default function App() {
       });
       setShowPreviewModal(true);
 
-      // Run MediaPipe ImageSegmenter only for portrait/silhouette (light_rays uses volumetric gap-aperture analysis)
+      // Run MediaPipe ImageSegmenter only for portrait/silhouette
       const mask =
-        sceneId === 'silhouette' || sceneId === 'portrait'
+        resolvedScene === 'silhouette' || resolvedScene === 'portrait'
           ? await sharedVisionEngine.segmentSubjectMask(frame.canvas)
           : null;
 
       setCaptured((prev) => (prev ? { ...prev, subjectMask: mask } : prev));
-      await runAutoEdit(frame, sceneId, defaultIntensity, mask, null);
+      await runAutoEdit(frame, sceneId, resolvedScene, defaultIntensity, mask, null, true);
     } finally {
       setIsCapturing(false);
     }
-  }, [camera, guidance?.score, isCapturing, runAutoEdit, sceneId]);
+  }, [camera, guidance?.autoScene?.label, guidance?.effectiveSceneId, guidance?.score, isCapturing, runAutoEdit, sceneId]);
 
   const handleChangePreviewScene = useCallback(
     async (nextScene: SceneId) => {
       if (!captured) return;
-      const nextIntensity = SCENE_PRESETS[nextScene].defaultIntensity;
+      const nextResolved: ConcreteSceneId =
+        nextScene === 'auto' ? captured.autoDetectedSceneId : nextScene;
+      const nextIntensity = SCENE_PRESETS[nextResolved].defaultIntensity;
       setCaptured((prev) =>
-        prev ? { ...prev, editSceneId: nextScene, intensity: nextIntensity, isProcessing: true } : prev
+        prev
+          ? {
+              ...prev,
+              editSceneId: nextScene,
+              resolvedSceneId: nextResolved,
+              intensity: nextIntensity,
+              isProcessing: true,
+            }
+          : prev
       );
 
       let mask = captured.subjectMask;
-      if (!mask && (nextScene === 'silhouette' || nextScene === 'portrait')) {
+      if (!mask && (nextResolved === 'silhouette' || nextResolved === 'portrait')) {
         mask = await sharedVisionEngine.segmentSubjectMask(captured.frame.canvas);
         setCaptured((prev) => (prev ? { ...prev, subjectMask: mask } : prev));
       }
@@ -280,9 +328,11 @@ export default function App() {
       await runAutoEdit(
         captured.frame,
         nextScene,
+        nextResolved,
         nextIntensity,
         mask,
-        captured.lightSource
+        captured.lightSource,
+        captured.aiRefineEnabled
       );
     },
     [captured, runAutoEdit]
@@ -295,9 +345,11 @@ export default function App() {
       void runAutoEdit(
         captured.frame,
         captured.editSceneId,
+        captured.resolvedSceneId,
         nextIntensity,
         captured.subjectMask,
-        captured.lightSource
+        captured.lightSource,
+        captured.aiRefineEnabled
       );
     },
     [captured, runAutoEdit]
@@ -310,13 +362,30 @@ export default function App() {
       void runAutoEdit(
         captured.frame,
         captured.editSceneId,
+        captured.resolvedSceneId,
         captured.intensity,
         captured.subjectMask,
-        nextPoint
+        nextPoint,
+        captured.aiRefineEnabled
       );
     },
     [captured, runAutoEdit]
   );
+
+  const handleToggleAiRefine = useCallback(() => {
+    if (!captured) return;
+    const nextRefine = !captured.aiRefineEnabled;
+    setCaptured((prev) => (prev ? { ...prev, aiRefineEnabled: nextRefine } : prev));
+    void runAutoEdit(
+      captured.frame,
+      captured.editSceneId,
+      captured.resolvedSceneId,
+      captured.intensity,
+      captured.subjectMask,
+      captured.lightSource,
+      nextRefine
+    );
+  }, [captured, runAutoEdit]);
 
   if (screen === 'picker') {
     return (
@@ -330,11 +399,14 @@ export default function App() {
     );
   }
 
+  const liveViewfinderSceneId: SceneId =
+    sceneId === 'auto' ? (guidance?.effectiveSceneId ?? 'auto') : sceneId;
+
   return (
     <main className="relative h-full w-full overflow-hidden bg-black select-none">
       <CameraViewfinder
         videoRef={camera.videoRef}
-        sceneId={sceneId}
+        sceneId={liveViewfinderSceneId}
         zoom={camera.state.zoom}
         supportsHardwareZoom={camera.state.supportsHardwareZoom}
         facingMode={camera.state.facingMode}
@@ -384,7 +456,11 @@ export default function App() {
           editedDataUrl={captured.editedDataUrl}
           editedBlob={captured.editedBlob}
           sceneId={captured.editSceneId}
+          resolvedSceneId={captured.resolvedSceneId}
+          autoSceneLabel={captured.autoSceneLabel}
           intensity={captured.intensity}
+          aiRefineEnabled={captured.aiRefineEnabled}
+          appliedRefinements={captured.appliedRefinements}
           compositionScore={captured.compositionScore}
           isProcessing={captured.isProcessing}
           usedSubjectMask={captured.usedSubjectMask}
@@ -392,6 +468,7 @@ export default function App() {
           onChangeLightSource={handleChangeLightSource}
           onChangeScene={handleChangePreviewScene}
           onChangeIntensity={handleChangeIntensity}
+          onToggleAiRefine={handleToggleAiRefine}
           onRetake={() => setShowPreviewModal(false)}
         />
       )}

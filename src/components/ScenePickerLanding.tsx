@@ -8,6 +8,7 @@ import {
   Contrast,
   Smartphone,
   ShieldCheck,
+  Wand2,
 } from 'lucide-react';
 import { SCENE_LIST, SceneId } from '../ai/scenePresets';
 
@@ -20,6 +21,7 @@ interface ScenePickerLandingProps {
 }
 
 const SCENE_ICONS: Record<SceneId, React.ReactNode> = {
+  auto: <Wand2 className="h-5 w-5" />,
   portrait: <UserRound className="h-5 w-5" />,
   food: <Utensils className="h-5 w-5" />,
   silhouette: <Contrast className="h-5 w-5" />,
@@ -62,9 +64,9 @@ export const ScenePickerLanding: React.FC<ScenePickerLandingProps> = ({
             Mau bikin foto seperti apa?
           </h2>
           <p className="mt-1.5 text-sm leading-relaxed text-zinc-400">
-            Pilih konsep di awal — AI akan memandu komposisi &amp; cahaya secara real-time, lalu{' '}
-            <span className="font-medium text-amber-300">langsung mengedit foto otomatis</span>{' '}
-            setelah jepret.
+            Pilih <span className="font-medium text-violet-300">AI Auto Scene</span> agar AI membaca
+            scene &amp; angle otomatis, atau pilih preset khusus — lalu{' '}
+            <span className="font-medium text-amber-300">AI Refine memoles foto</span> setelah jepret.
           </p>
         </div>
 
@@ -72,12 +74,15 @@ export const ScenePickerLanding: React.FC<ScenePickerLandingProps> = ({
         <div className="mt-4 grid grid-cols-1 gap-3 sm:grid-cols-2">
           {SCENE_LIST.map((scene) => {
             const isSelected = scene.id === selectedScene;
+            const isAutoCard = scene.id === 'auto';
             return (
               <button
                 key={scene.id}
                 type="button"
                 onClick={() => onSelectScene(scene.id)}
                 className={`group relative overflow-hidden rounded-2xl border p-4 text-left transition-all duration-200 ${
+                  isAutoCard ? 'sm:col-span-2' : ''
+                } ${
                   isSelected
                     ? 'border-amber-400/80 bg-gradient-to-br shadow-lg shadow-amber-500/10 ring-1 ring-amber-400/50 ' +
                       scene.cardGradient
@@ -90,12 +95,19 @@ export const ScenePickerLanding: React.FC<ScenePickerLandingProps> = ({
                   >
                     {SCENE_ICONS[scene.id]}
                   </div>
-                  {isSelected && (
-                    <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
-                      <Sparkles className="h-3 w-3" />
-                      Dipilih
-                    </span>
-                  )}
+                  <div className="flex items-center gap-1.5">
+                    {isAutoCard && !isSelected && (
+                      <span className="rounded-full bg-violet-500/20 px-2.5 py-0.5 text-[10px] font-semibold text-violet-200 ring-1 ring-violet-400/30">
+                        Rekomendasi
+                      </span>
+                    )}
+                    {isSelected && (
+                      <span className="inline-flex items-center gap-1 rounded-full bg-amber-400/20 px-2.5 py-0.5 text-[11px] font-semibold text-amber-300">
+                        <Sparkles className="h-3 w-3" />
+                        Dipilih
+                      </span>
+                    )}
+                  </div>
                 </div>
 
                 <div className="mt-3">

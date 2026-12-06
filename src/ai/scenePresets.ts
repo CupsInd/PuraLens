@@ -1,4 +1,5 @@
-export type SceneId = 'portrait' | 'food' | 'silhouette' | 'light_rays';
+export type ConcreteSceneId = 'portrait' | 'food' | 'silhouette' | 'light_rays';
+export type SceneId = 'auto' | ConcreteSceneId;
 
 export interface ScenePreset {
   id: SceneId;
@@ -41,6 +42,22 @@ export const FOOD_LABELS = new Set([
 ]);
 
 export const SCENE_PRESETS: Record<SceneId, ScenePreset> = {
+  auto: {
+    id: 'auto',
+    name: 'AI Auto Scene',
+    shortName: 'Auto',
+    tagline: 'Deteksi Scene, Angle & AI Refine Poles',
+    description:
+      'AI otomatis membaca scene yang terlihat (Portrait, Food, Siluet, Sela Cahaya, atau Pemandangan), merekomendasikan angle pas, lalu memoles hasil foto.',
+    shootingTip: 'Arahkan kamera ke objek — AI otomatis memilih scene & sudut terbaik.',
+    autoEditSummary: 'Auto Scene Detect + AI Refine Poles (exposure, white balance, detail & tone)',
+    accentColor: '#a78bfa',
+    badgeGradient: 'from-violet-400 via-amber-300 to-emerald-400',
+    cardGradient: 'from-violet-950/90 via-zinc-900 to-emerald-950/60',
+    liveCssFilter: 'contrast(1.05) saturate(1.08)',
+    idealHeightRange: [0.24, 0.62],
+    defaultIntensity: 82,
+  },
   portrait: {
     id: 'portrait',
     name: 'Auto & Portrait',
@@ -63,7 +80,7 @@ export const SCENE_PRESETS: Record<SceneId, ScenePreset> = {
     shortName: 'Food',
     tagline: 'Appetizing Warmth & Sharp Texture',
     description:
-      'Kenali piring, minuman, dan hidangan. Pandu jarak agar detail makanan penuh & warna lebih menggugah selera.',
+      'Kenali piring, minuman, dan hidangan. Pandu jarak & sudut agar detail makanan penuh dan menggugah selera.',
     shootingTip: 'Ambil dari sudut 45° atau atas, dekatkan sampai hidangan mengisi frame.',
     autoEditSummary: 'Warm golden tone, selective food vibrance, & micro-clarity',
     accentColor: '#fb923c',
@@ -108,6 +125,7 @@ export const SCENE_PRESETS: Record<SceneId, ScenePreset> = {
 };
 
 export const SCENE_LIST: ScenePreset[] = [
+  SCENE_PRESETS.auto,
   SCENE_PRESETS.portrait,
   SCENE_PRESETS.food,
   SCENE_PRESETS.silhouette,

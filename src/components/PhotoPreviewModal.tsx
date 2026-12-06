@@ -8,16 +8,21 @@ import {
   Loader2,
   Check,
   SunMedium,
+  Wand2,
 } from 'lucide-react';
 import { Point2D } from '../ai/lightAnalyzer';
-import { SCENE_LIST, SCENE_PRESETS, SceneId } from '../ai/scenePresets';
+import { ConcreteSceneId, SCENE_LIST, SCENE_PRESETS, SceneId } from '../ai/scenePresets';
 
 interface PhotoPreviewModalProps {
   originalDataUrl: string;
   editedDataUrl: string | null;
   editedBlob: Blob | null;
   sceneId: SceneId;
+  resolvedSceneId: ConcreteSceneId;
+  autoSceneLabel?: string;
   intensity: number;
+  aiRefineEnabled: boolean;
+  appliedRefinements: string[];
   compositionScore: number;
   isProcessing: boolean;
   usedSubjectMask: boolean;
@@ -25,6 +30,7 @@ interface PhotoPreviewModalProps {
   onChangeLightSource: (point: Point2D) => void;
   onChangeScene: (sceneId: SceneId) => void;
   onChangeIntensity: (value: number) => void;
+  onToggleAiRefine: () => void;
   onRetake: () => void;
 }
 
@@ -33,7 +39,11 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
   editedDataUrl,
   editedBlob,
   sceneId,
+  resolvedSceneId,
+  autoSceneLabel,
   intensity,
+  aiRefineEnabled,
+  appliedRefinements,
   compositionScore,
   isProcessing,
   usedSubjectMask,
@@ -41,6 +51,7 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
   onChangeLightSource,
   onChangeScene,
   onChangeIntensity,
+  onToggleAiRefine,
   onRetake,
 }) => {
   const [splitPercent, setSplitPercent] = useState(100);
@@ -56,8 +67,10 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
   const stageRef = useRef<HTMLDivElement | null>(null);
 
   const preset = SCENE_PRESETS[sceneId];
+  const resolvedPreset = SCENE_PRESETS[resolvedSceneId];
   const displayEdited = editedDataUrl ?? originalDataUrl;
-  const canAdjustLight = !showCompare && (sceneId === 'light_rays' || sceneId === 'silhouette');
+  const canAdjustLight =
+    !showCompare && (resolvedSceneId === 'light_rays' || resolvedSceneId === 'silhouette');
 
   const measureImageBounds = React.useCallback(() => {
     const img = imgRef.current;
@@ -158,13 +171,18 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
   };
 
   const modeBadgeLabel =
-    sceneId === 'light_rays'
-      ? 'Volumetric Sela-Cahaya Aktif'
-      : sceneId === 'food'
+    resolvedSceneId === 'light_rays'
+      ? 'Volumetric Sela-Cahaya'
+      : resolvedSceneId === 'food'
         ? 'AI Color & Clarity'
         : usedSubjectMask
-          ? 'AI Subject Mask Aktif'
+          ? 'AI Subject Mask'
           : 'Adaptive Tone & Light';
+
+  const editTitle =
+    sceneId === 'auto'
+      ? `Auto → ${autoSceneLabel ?? resolvedPreset.shortName}`
+      : preset.name;
 
   return (
     <div className="safe-top safe-bottom fixed inset-0 z-40 flex flex-col bg-zinc-950">
@@ -285,24 +303,58 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
             <Loader2 className="h-8 w-8 animate-spin text-amber-400" />
             <div className="text-center">
               <p className="text-sm font-semibold text-white">
-                Menerapkan AI Edit: {preset.name}
+                Memoles AI Edit: {editTitle}
               </p>
-              <p className="mt-0.5 text-xs text-zinc-300">{preset.autoEditSummary}</p>
+              <p className="mt-0.5 text-xs text-zinc-300">
+                {aiRefineEnabled
+                  ? 'Auto-Exposure, White Balance, Detail Tajam & Tone Polish'
+                  : resolvedPreset.autoEditSummary}
+              </p>
             </div>
           </div>
         )}
       </div>
 
       {/* Bottom AI Edit Controls */}
-      <div className="space-y-3 border-t border-white/10 bg-zinc-950 px-4 pb-4 pt-3">
-        {/* Status badge */}
-        <div className="flex items-center justify-between text-xs">
-          <div className="flex items-center gap-1.5 text-amber-300">
-            <Sparkles className="h-3.5 w-3.5" />
-            <span className="font-semibold">AI Auto-Edit: {preset.name}</span>
+      <div className="space-y-2.5 border-t border-white/10 bg-zinc-950 px-4 pb-4 pt-3">
+        {/* Status header + 1-Tap AI Refine Poles Toggle */}
+        <div className="flex items-center justify-between gap-2 text-xs">
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5 text-amber-300">
+              <Sparkles className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate font-semibold">{editTitle}</span>
+            </div>
+            <span className="text-[10px] text-zinc-400">{modeBadgeLabel}</span>
           </div>
-          <span className="text-[11px] text-zinc-400">{modeBadgeLabel}</span>
+
+          <button
+            type="button"
+            onClick={onToggleAiRefine}
+            disabled={isProcessing}
+            className={`inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1.5 text-[11px] font-semibold transition active:scale-95 disabled:opacity-50 ${
+              aiRefineEnabled
+                ? 'bg-violet-500/25 text-violet-200 ring-1 ring-violet-400/60 shadow-sm shadow-violet-500/20'
+                : 'bg-zinc-900 text-zinc-400 ring-1 ring-white/10'
+            }`}
+          >
+            <Wand2 className="h-3.5 w-3.5" />
+            AI Refine Poles {aiRefineEnabled ? 'ON' : 'OFF'}
+          </button>
         </div>
+
+        {/* Live AI Refine Polish Summary Chips */}
+        {aiRefineEnabled && appliedRefinements.length > 0 && (
+          <div className="flex flex-wrap items-center gap-1">
+            {appliedRefinements.map((tag) => (
+              <span
+                key={tag}
+                className="rounded-full bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/25"
+              >
+                ✓ {tag}
+              </span>
+            ))}
+          </div>
+        )}
 
         {/* Intensity Slider */}
         <div className="flex items-center gap-3">
@@ -324,17 +376,21 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
           {SCENE_LIST.map((s) => {
             const active = s.id === sceneId;
+            const isAuto = s.id === 'auto';
             return (
               <button
                 key={s.id}
                 type="button"
                 onClick={() => onChangeScene(s.id)}
-                className={`whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold transition ${
+                className={`inline-flex items-center gap-1 whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold transition ${
                   active
-                    ? 'bg-amber-400 text-zinc-950'
+                    ? isAuto
+                      ? 'bg-gradient-to-r from-violet-400 to-amber-300 text-zinc-950'
+                      : 'bg-amber-400 text-zinc-950'
                     : 'bg-zinc-900 text-zinc-300 ring-1 ring-white/10 hover:bg-zinc-800'
                 }`}
               >
+                {isAuto && <Sparkles className="h-3 w-3" />}
                 {s.shortName}
               </button>
             );

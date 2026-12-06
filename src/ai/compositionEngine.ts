@@ -1,5 +1,10 @@
+import {
+  AngleRecommendation,
+  AutoSceneDetection,
+  detectAutoScene,
+} from './autoSceneDetector';
 import { LightAnalysis, Point2D } from './lightAnalyzer';
-import { FOOD_LABELS, SCENE_PRESETS, SceneId } from './scenePresets';
+import { ConcreteSceneId, FOOD_LABELS, SCENE_PRESETS, SceneId } from './scenePresets';
 
 export type FoodAngleMode = '45deg' | 'flatlay' | 'hero';
 
@@ -12,7 +17,8 @@ export interface OrientationInput {
 }
 
 export interface AngleGuidance {
-  mode: FoodAngleMode;
+  mode: FoodAngleMode | 'auto_angle';
+  label: string;
   targetBeta: number;
   currentBeta: number;
   currentGamma: number;
@@ -70,6 +76,12 @@ export interface CompositionGuidance {
   angleGuidance?: AngleGuidance;
   telemetry?: TelemetryChip[];
   horizonRollDeg?: number;
+  /** Active auto-detected scene metadata (populated when sceneId === 'auto') */
+  autoScene?: AutoSceneDetection;
+  /** Effective concrete scene driving framing & mood */
+  effectiveSceneId?: ConcreteSceneId;
+  /** Scene-tailored shooting angle recommendation */
+  recommendedAngle?: AngleRecommendation;
 }
 
 export interface SmoothingState {
@@ -239,6 +251,7 @@ export function computeFoodAngleGuidance(
 
   return {
     mode,
+    label: mode === 'flatlay' ? 'Flat-Lay 90°' : mode === '45deg' ? '45° Classic' : 'Hero 85°',
     targetBeta,
     currentBeta,
     currentGamma,
@@ -250,8 +263,125 @@ export function computeFoodAngleGuidance(
 }
 
 /**
- * Computes scene-aware composition guidance (Rule of Thirds, Food Angle Assist,
- * Backlight Silhouette, Light Rays placement, directional cues, and zoom recommendations).
+ * Evaluates live phone orientation against any AI-recommended shooting angle
+ * (Portrait Eye-Level, Silhouette Low-Angle, Light Rays Upward, Scenery Horizon, Food 45°/Flat-Lay/Hero).
+ */
+export function computeRecommendedAngleGuidance(
+  rec: AngleRecommendation,
+  orientation?: OrientationInput
+): AngleGuidance | undefined {
+  if (!orientation || !orientation.available) return undefined;
+
+  if (rec.foodAngleMode) {
+    return computeFoodAngleGuidance(rec.foodAngleMode, orientation);
+  }
+
+  const currentBeta = Math.round(orientation.beta);
+  const currentGamma = Math.round(orientation.gamma);
+  const betaDiff = currentBeta - rec.targetBeta;
+
+  const isPitchOk = Math.abs(betaDiff) <= rec.tolerance;
+  const isRollLevel = Math.abs(currentGamma) <= rec.rollTolerance;
+  const isAngleAligned = isPitchOk && isRollLevel;
+
+  let angleCue = '';
+  if (isAngleAligned) {
+    angleCue = `Angle ${rec.label} Pas! (${currentBeta}°)`;
+  } else if (!isPitchOk) {
+    if (rec.targetBeta > 92) {
+      angleCue =
+        betaDiff < 0
+          ? `Dongakkan HP sedikit (${currentBeta}° → ${rec.targetBeta}°)`
+          : `Turunkan arah HP sedikit (${currentBeta}° → ${rec.targetBeta}°)`;
+    } else {
+      angleCue =
+        betaDiff > 0
+          ? `Miringkan HP sedikit ke bawah (${currentBeta}° → ${rec.targetBeta}°)`
+          : `Tegakkan HP sedikit (${currentBeta}° → ${rec.targetBeta}°)`;
+    }
+  } else {
+    angleCue =
+      currentGamma > 0
+        ? 'Luruskan horizon (HP miring ke kanan)'
+        : 'Luruskan horizon (HP miring ke kiri)';
+  }
+
+  return {
+    mode: 'auto_angle',
+    label: rec.label,
+    targetBeta: rec.targetBeta,
+    currentBeta,
+    currentGamma,
+    betaDiff,
+    isAngleAligned,
+    isRollLevel,
+    angleCue,
+  };
+}
+
+function defaultAngleForScene(
+  scene: ConcreteSceneId,
+  foodAngleMode: FoodAngleMode
+): AngleRecommendation {
+  if (scene === 'food') {
+    return foodAngleMode === 'flatlay'
+      ? {
+          label: 'Flat-Lay 90°',
+          targetBeta: 0,
+          tolerance: 8,
+          rollTolerance: 8,
+          foodAngleMode: 'flatlay',
+          reason: 'Sejajarkan HP datar di atas meja',
+        }
+      : foodAngleMode === 'hero'
+        ? {
+            label: 'Hero 85°',
+            targetBeta: 85,
+            tolerance: 10,
+            rollTolerance: 6,
+            foodAngleMode: 'hero',
+            reason: 'Ambil sejajar mata hidangan tinggi',
+          }
+        : {
+            label: '45° Classic',
+            targetBeta: 45,
+            tolerance: 9,
+            rollTolerance: 6,
+            foodAngleMode: '45deg',
+            reason: 'Miringkan 45° dari atas hidangan',
+          };
+  }
+  if (scene === 'silhouette') {
+    return {
+      label: 'Low-Angle 100°',
+      targetBeta: 100,
+      tolerance: 12,
+      rollTolerance: 6,
+      reason: 'Dongak sedikit agar siluet memotong latar terang',
+    };
+  }
+  if (scene === 'light_rays') {
+    return {
+      label: 'Dongak 104°',
+      targetBeta: 104,
+      tolerance: 14,
+      rollTolerance: 8,
+      reason: 'Dongakkan sedikit dengan cahaya di sudut atas',
+    };
+  }
+  return {
+    label: 'Eye-Level 88°',
+    targetBeta: 88,
+    tolerance: 10,
+    rollTolerance: 5,
+    reason: 'Sejajar mata subjek agar proporsi natural',
+  };
+}
+
+/**
+ * Computes scene-aware composition guidance (Auto Scene Detection, Rule of Thirds,
+ * Smart Angle Assist, Backlight Silhouette, Light Rays placement, directional cues,
+ * and zoom recommendations).
  */
 export function computeCompositionGuidance(params: {
   subjects: DetectedSubject[];
@@ -261,6 +391,7 @@ export function computeCompositionGuidance(params: {
   smoothing?: SmoothingState;
   foodAngleMode?: FoodAngleMode;
   orientation?: OrientationInput;
+  autoScene?: AutoSceneDetection;
 }): CompositionGuidance {
   const {
     subjects,
@@ -271,15 +402,31 @@ export function computeCompositionGuidance(params: {
     foodAngleMode = '45deg',
     orientation,
   } = params;
-  const preset = SCENE_PRESETS[sceneId];
-  const primary = selectPrimarySubject(subjects, sceneId);
+
+  const isAutoMode = sceneId === 'auto';
+  const autoScene: AutoSceneDetection | undefined = isAutoMode
+    ? (params.autoScene ?? detectAutoScene({ subjects, light, orientation }))
+    : undefined;
+
+  const activeScene: ConcreteSceneId = autoScene ? autoScene.effectiveSceneId : (sceneId as ConcreteSceneId);
+  const activeFoodAngleMode: FoodAngleMode =
+    autoScene?.recommendedAngle.foodAngleMode ?? foodAngleMode;
+  const recommendedAngle: AngleRecommendation =
+    autoScene?.recommendedAngle ?? defaultAngleForScene(activeScene, activeFoodAngleMode);
+
+  const preset = SCENE_PRESETS[activeScene];
+  const primary = selectPrimarySubject(subjects, activeScene);
 
   const angleGuidance =
-    sceneId === 'food' ? computeFoodAngleGuidance(foodAngleMode, orientation) : undefined;
+    activeScene === 'food'
+      ? computeFoodAngleGuidance(activeFoodAngleMode, orientation)
+      : isAutoMode
+        ? computeRecommendedAngleGuidance(recommendedAngle, orientation)
+        : undefined;
   const horizonRollDeg = orientation?.available ? Math.round(orientation.gamma) : undefined;
 
   const smoothedLightPoint =
-    sceneId === 'silhouette' || sceneId === 'light_rays'
+    activeScene === 'silhouette' || activeScene === 'light_rays'
       ? smoothing
         ? emaPoint(smoothing.lightPoint, light.brightestPoint, 0.28)
         : light.brightestPoint
@@ -295,7 +442,7 @@ export function computeCompositionGuidance(params: {
   // No COCO/Face subject detected yet
   if (!primary) {
     // Dedicated AI Canopy / Landscape Light-Rays Guidance (works on trees, windows, architecture!)
-    if (sceneId === 'light_rays' && smoothedLightPoint) {
+    if (activeScene === 'light_rays' && smoothedLightPoint) {
       if (!light.hasStrongLightSource) {
         const lowScore = Math.round(light.contrastScore * 35);
         return {
@@ -312,11 +459,15 @@ export function computeCompositionGuidance(params: {
           instruction: 'Cari sumber cahaya kuat (celah daun / jendela)',
           zoomSuggestion: { action: 'ideal', label: 'Siap' },
           lightPoint: smoothedLightPoint,
+          angleGuidance,
           telemetry: [
             { label: 'Kontras', value: `${contrastPct}%`, status: 'warn' },
             { label: 'Sela', value: 'Lemah', status: 'warn' },
           ],
           horizonRollDeg,
+          autoScene,
+          effectiveSceneId: activeScene,
+          recommendedAngle,
         };
       }
 
@@ -377,6 +528,7 @@ export function computeCompositionGuidance(params: {
         zoomSuggestion: { action: 'ideal', label: 'Siap' },
         lightPoint: smoothedLightPoint,
         lightTargetPoint: lightTarget,
+        angleGuidance,
         telemetry: [
           { label: 'Sela', value: gapLabel, status: gapScore >= 0.28 ? 'good' : 'neutral' },
           { label: 'Kontras', value: `${contrastPct}%`, status: contrastOk ? 'good' : 'warn' },
@@ -387,13 +539,83 @@ export function computeCompositionGuidance(params: {
           },
         ],
         horizonRollDeg,
+        autoScene,
+        effectiveSceneId: activeScene,
+        recommendedAngle,
+      };
+    }
+
+    // Auto Scenery / Landscape / Architecture mode (gives live angle & horizon guidance even without COCO subjects!)
+    if (isAutoMode && autoScene?.kind === 'scenery') {
+      const aligned = angleGuidance ? angleGuidance.isAngleAligned : false;
+      const sceneryScore = angleGuidance
+        ? aligned
+          ? 88
+          : Math.round(
+              Math.max(
+                42,
+                84 - Math.abs(angleGuidance.betaDiff) * 1.2 - Math.abs(angleGuidance.currentGamma) * 2
+              )
+            )
+        : 72;
+
+      const telemetry: TelemetryChip[] = [
+        {
+          label: 'Angle',
+          value: recommendedAngle.label,
+          status: aligned ? 'good' : 'neutral',
+        },
+      ];
+      if (angleGuidance) {
+        telemetry.push({
+          label: 'Pitch',
+          value: `${angleGuidance.currentBeta}°`,
+          status: Math.abs(angleGuidance.betaDiff) <= recommendedAngle.tolerance ? 'good' : 'warn',
+        });
+        telemetry.push({
+          label: 'Horizon',
+          value: angleGuidance.isRollLevel ? 'Lurus' : `${angleGuidance.currentGamma}°`,
+          status: angleGuidance.isRollLevel ? 'good' : 'warn',
+        });
+      } else {
+        telemetry.push({
+          label: 'Kontras',
+          value: `${contrastPct}%`,
+          status: light.contrastScore >= 0.35 ? 'good' : 'neutral',
+        });
+      }
+
+      return {
+        hasSubject: false,
+        subjectLabel: '',
+        subjectAnchor: { x: 0.5, y: 0.5 },
+        targetPoint: { x: 0.5, y: 0.5 },
+        subjectBox: null,
+        dx: 0,
+        dy: 0,
+        distance: 0,
+        isAligned: aligned,
+        score: sceneryScore,
+        instruction: angleGuidance
+          ? aligned
+            ? 'Horizon & Angle Pas! Siap Jepret'
+            : angleGuidance.angleCue
+          : recommendedAngle.reason,
+        zoomSuggestion: { action: 'ideal', label: 'Siap' },
+        lightPoint: smoothedLightPoint,
+        angleGuidance,
+        telemetry,
+        horizonRollDeg,
+        autoScene,
+        effectiveSceneId: activeScene,
+        recommendedAngle,
       };
     }
 
     let instruction = 'Arahkan kamera ke subjek utama';
     const telemetry: TelemetryChip[] = [];
 
-    if (sceneId === 'food') {
+    if (activeScene === 'food') {
       instruction = angleGuidance ? angleGuidance.angleCue : 'Arahkan ke piring atau hidangan';
       if (angleGuidance) {
         telemetry.push({
@@ -403,7 +625,7 @@ export function computeCompositionGuidance(params: {
         });
       }
       telemetry.push({ label: 'Subjek', value: 'Mencari...', status: 'neutral' });
-    } else if (sceneId === 'silhouette') {
+    } else if (activeScene === 'silhouette') {
       instruction = light.hasStrongLightSource
         ? 'Backlight siap — masukkan subjek di depan cahaya'
         : 'Cari latar belakang terang (jendela / langit)';
@@ -432,16 +654,16 @@ export function computeCompositionGuidance(params: {
       hasSubject: false,
       subjectLabel: '',
       subjectAnchor: { x: 0.5, y: 0.5 },
-      targetPoint: { x: 0.5, y: sceneId === 'portrait' ? 0.33 : 0.5 },
+      targetPoint: { x: 0.5, y: activeScene === 'portrait' ? 0.33 : 0.5 },
       subjectBox: null,
       dx: 0,
       dy: 0,
       distance: 0,
       isAligned: false,
-      score: sceneId === 'silhouette' && light.hasStrongLightSource ? 42 : 0,
+      score: activeScene === 'silhouette' && light.hasStrongLightSource ? 42 : 0,
       instruction,
       secondaryTip:
-        sceneId === 'food' && angleGuidance
+        activeScene === 'food' && angleGuidance
           ? 'Arahkan ke hidangan untuk framing otomatis'
           : undefined,
       zoomSuggestion: { action: 'ideal', label: 'Siap' },
@@ -449,6 +671,9 @@ export function computeCompositionGuidance(params: {
       angleGuidance,
       telemetry,
       horizonRollDeg,
+      autoScene,
+      effectiveSceneId: activeScene,
+      recommendedAngle,
     };
   }
 
@@ -464,18 +689,17 @@ export function computeCompositionGuidance(params: {
           y: primary.box.y + primary.box.height * 0.5,
         };
 
-  // Compute ideal target point based on scene
+  // Compute ideal target point based on active concrete scene
   let rawTarget: Point2D;
   const activeLight = smoothedLightPoint ?? light.brightestPoint;
-  if (sceneId === 'portrait') {
+  if (activeScene === 'portrait') {
     rawTarget = nearestPoint(rawAnchor, PORTRAIT_TARGETS);
-  } else if (sceneId === 'food') {
-    // In Flat-Lay mode, center framing is strongest; in 45deg/hero allow center or thirds
+  } else if (activeScene === 'food') {
     rawTarget =
-      foodAngleMode === 'flatlay'
+      activeFoodAngleMode === 'flatlay'
         ? { x: 0.5, y: 0.5 }
         : nearestPoint(rawAnchor, FOOD_TARGETS);
-  } else if (sceneId === 'silhouette') {
+  } else if (activeScene === 'silhouette') {
     if (light.hasStrongLightSource) {
       rawTarget = {
         x: Math.min(0.7, Math.max(0.3, activeLight.x)),
@@ -509,14 +733,14 @@ export function computeCompositionGuidance(params: {
   const alignThreshold = 0.075;
   const posAligned = distance <= alignThreshold;
   const isAligned =
-    sceneId === 'food' && angleGuidance
+    (activeScene === 'food' || isAutoMode) && angleGuidance
       ? posAligned && angleGuidance.isAngleAligned
       : posAligned;
 
   // Zoom suggestion from subject size relative to scene's ideal range
   const [minH, maxH] = preset.idealHeightRange;
   const sizeMetric =
-    sceneId === 'food'
+    activeScene === 'food'
       ? Math.max(primary.box.width, primary.box.height)
       : primary.box.height;
 
@@ -555,7 +779,7 @@ export function computeCompositionGuidance(params: {
 
   // Human-friendly Indonesian directional / angle cue
   let instruction = 'Komposisi Pas! Tekan Jepret';
-  if (sceneId === 'food' && angleGuidance && !angleGuidance.isAngleAligned) {
+  if ((activeScene === 'food' || isAutoMode) && angleGuidance && !angleGuidance.isAngleAligned) {
     instruction = angleGuidance.angleCue;
   } else if (!posAligned) {
     const absX = Math.abs(dx);
@@ -569,13 +793,15 @@ export function computeCompositionGuidance(params: {
       const vert = dy > 0 ? 'atas' : 'bawah';
       instruction = `Geser ke ${horiz}-${vert}`;
     }
-  } else if (sceneId === 'food' && angleGuidance?.isAngleAligned) {
+  } else if (activeScene === 'food' && angleGuidance?.isAngleAligned) {
     instruction = 'Sudut & Komposisi Food Pas! Jepret';
+  } else if (isAutoMode && angleGuidance?.isAngleAligned) {
+    instruction = `Angle ${recommendedAngle.label} & Komposisi Pas! Jepret`;
   }
 
   // Secondary context tip (kept concise so it never clutters the viewfinder)
   let secondaryTip: string | undefined;
-  if (sceneId === 'food' && angleGuidance) {
+  if (activeScene === 'food' && angleGuidance) {
     secondaryTip = angleGuidance.isAngleAligned
       ? zoomSuggestion.action === 'zoom_in'
         ? 'Dekatkan agar tekstur makanan makin detail'
@@ -583,11 +809,11 @@ export function computeCompositionGuidance(params: {
       : !posAligned
         ? 'Posisikan hidangan ke lingkaran target'
         : undefined;
-  } else if (sceneId === 'silhouette' && !light.hasStrongLightSource) {
+  } else if (activeScene === 'silhouette' && !light.hasStrongLightSource) {
     secondaryTip = 'Cari latar lebih terang agar siluet lebih tegas';
-  } else if (sceneId === 'light_rays' && light.contrastScore < 0.35) {
+  } else if (activeScene === 'light_rays' && light.contrastScore < 0.35) {
     secondaryTip = 'Arahkan ke sisi cahaya miring agar ray dramatis';
-  } else if (sceneId === 'food' && zoomSuggestion.action === 'zoom_in') {
+  } else if (activeScene === 'food' && zoomSuggestion.action === 'zoom_in') {
     secondaryTip = 'Dekatkan agar tekstur makanan makin detail';
   }
 
@@ -598,9 +824,9 @@ export function computeCompositionGuidance(params: {
       ? 20
       : Math.max(6, 20 - Math.abs(sizeMetric - (minH + maxH) / 2) * 35);
   const angleOrLightBonus =
-    sceneId === 'food' && angleGuidance
+    angleGuidance
       ? Math.max(0, 25 - Math.abs(angleGuidance.betaDiff) * 0.7 - Math.abs(angleGuidance.currentGamma) * 0.5)
-      : sceneId === 'silhouette' || sceneId === 'light_rays'
+      : activeScene === 'silhouette' || activeScene === 'light_rays'
         ? light.hasStrongLightSource
           ? 10
           : light.contrastScore * 10
@@ -611,19 +837,27 @@ export function computeCompositionGuidance(params: {
   const subjectLabel = primary.kind === 'face' ? 'Wajah' : primary.label;
   const telemetry: TelemetryChip[] = [
     {
-      label: sceneId === 'food' ? 'Hidangan' : 'Subjek',
+      label: activeScene === 'food' ? 'Hidangan' : 'Subjek',
       value: subjectLabel,
       status: posAligned ? 'good' : 'neutral',
     },
   ];
 
-  if (sceneId === 'food' && angleGuidance) {
+  if (angleGuidance) {
     telemetry.push({
       label: 'Sudut',
-      value: `${angleGuidance.currentBeta}°`,
+      value: `${angleGuidance.currentBeta}° → ${angleGuidance.targetBeta}°`,
       status: angleGuidance.isAngleAligned ? 'good' : 'warn',
     });
-  } else if (sceneId === 'light_rays') {
+  } else if (isAutoMode) {
+    telemetry.push({
+      label: 'Angle',
+      value: recommendedAngle.label,
+      status: 'neutral',
+    });
+  }
+
+  if (activeScene === 'light_rays') {
     telemetry.push({
       label: 'Kontras',
       value: `${contrastPct}%`,
@@ -636,13 +870,13 @@ export function computeCompositionGuidance(params: {
         status: 'good',
       });
     }
-  } else if (sceneId === 'silhouette') {
+  } else if (activeScene === 'silhouette') {
     telemetry.push({
       label: 'Backlight',
       value: light.hasStrongLightSource ? 'Kuat' : 'Lemah',
       status: light.hasStrongLightSource ? 'good' : 'warn',
     });
-  } else {
+  } else if (!angleGuidance) {
     telemetry.push({
       label: 'Jarak',
       value: zoomSuggestion.action === 'ideal' ? 'Pas' : zoomSuggestion.label,
@@ -668,6 +902,9 @@ export function computeCompositionGuidance(params: {
     angleGuidance,
     telemetry,
     horizonRollDeg,
+    autoScene,
+    effectiveSceneId: activeScene,
+    recommendedAngle,
   };
 }
 

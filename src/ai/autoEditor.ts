@@ -1,5 +1,6 @@
+import { applyAiRefinePolish } from './aiRefiner';
 import { analyzeLightFromSource, Point2D } from './lightAnalyzer';
-import { SceneId } from './scenePresets';
+import { ConcreteSceneId, SceneId } from './scenePresets';
 
 export interface SubjectMaskData {
   mask: Float32Array;
@@ -12,6 +13,8 @@ export interface AutoEditResult {
   editedBlob: Blob;
   lightSource: Point2D;
   usedSubjectMask: boolean;
+  resolvedSceneId: ConcreteSceneId;
+  appliedRefinements: string[];
 }
 
 /**
@@ -70,7 +73,7 @@ export function gradePixelForScene(
 
   const lum = 0.2126 * nr + 0.7152 * ng + 0.0722 * nb;
 
-  if (sceneId === 'portrait') {
+  if (sceneId === 'portrait' || sceneId === 'auto') {
     // Balanced S-curve + subtle warmth + gentle background separation
     nr = applySCurve(nr, 0.35 * k);
     ng = applySCurve(ng, 0.35 * k);
@@ -454,16 +457,27 @@ function renderVolumetricLightRays(
 }
 
 /**
- * Applies full Auto AI Post-Capture Editing to a captured canvas according to the chosen scene model.
+ * Applies full Auto AI Post-Capture Editing (scene grading + AI Refine Poles + volumetric rays)
+ * to a captured canvas according to the chosen or auto-detected scene model.
  */
 export async function applyAutoSceneEdit(params: {
   sourceCanvas: HTMLCanvasElement;
   sceneId: SceneId;
+  resolvedSceneId?: ConcreteSceneId | null;
   intensityPercent: number;
   subjectMask: SubjectMaskData | null;
   customLightSource?: Point2D | null;
+  aiRefineEnabled?: boolean;
 }): Promise<AutoEditResult> {
-  const { sourceCanvas, sceneId, intensityPercent, subjectMask, customLightSource } = params;
+  const {
+    sourceCanvas,
+    sceneId,
+    resolvedSceneId,
+    intensityPercent,
+    subjectMask,
+    customLightSource,
+    aiRefineEnabled = true,
+  } = params;
   const intensity = Math.min(1, Math.max(0, intensityPercent / 100));
 
   const width = sourceCanvas.width;
@@ -488,13 +502,25 @@ export async function applyAutoSceneEdit(params: {
     Math.max(32, Math.round(height * sampleScale))
   );
   const effectiveLightSource = customLightSource ?? light.brightestPoint;
-  const sceneUsesMask = sceneId === 'portrait' || sceneId === 'silhouette';
+
+  // Resolve concrete scene if user is in 'auto' mode
+  const activeScene: ConcreteSceneId =
+    sceneId !== 'auto'
+      ? sceneId
+      : resolvedSceneId ??
+        (light.hasStrongLightSource &&
+        light.contrastScore >= 0.45 &&
+        (light.gapScore ?? 0) >= 0.22
+          ? 'light_rays'
+          : 'portrait');
+
+  const sceneUsesMask = activeScene === 'portrait' || activeScene === 'silhouette';
   const meaningfulMask = sceneUsesMask && isMaskMeaningful(subjectMask) ? subjectMask : null;
 
   const imageData = ctx.getImageData(0, 0, width, height);
   const data = imageData.data;
 
-  // Pixel-level scene grading
+  // 1. Pixel-level scene grading
   for (let y = 0; y < height; y++) {
     const ny = y / height;
     const dy = (ny - 0.5) * 2;
@@ -511,7 +537,7 @@ export async function applyAutoSceneEdit(params: {
         data[idx],
         data[idx + 1],
         data[idx + 2],
-        sceneId,
+        activeScene,
         intensity,
         subjectWeight,
         vignetteFactor
@@ -523,12 +549,23 @@ export async function applyAutoSceneEdit(params: {
     }
   }
 
+  // 2. AI Refine Poles pass (adaptive exposure, dynamic range, white balance, micro-clarity sharpening)
+  let appliedRefinements: string[] = [];
+  if (aiRefineEnabled && intensity > 0.05) {
+    const polish = applyAiRefinePolish(data, width, height, {
+      sceneId: activeScene,
+      strength: Math.min(1, 0.35 + intensity * 0.65),
+    });
+    data.set(polish.data);
+    appliedRefinements = polish.appliedRefinements;
+  }
+
   ctx.putImageData(imageData, 0, 0);
 
-  // Scene-specific natural volumetric light scattering
-  if (sceneId === 'light_rays') {
+  // 3. Scene-specific natural volumetric light scattering (on top of crisp refined pixels)
+  if (activeScene === 'light_rays') {
     renderVolumetricLightRays(ctx, sourceCanvas, width, height, effectiveLightSource, intensity);
-  } else if (sceneId === 'silhouette' && intensity > 0.2) {
+  } else if (activeScene === 'silhouette' && intensity > 0.2) {
     // Subtle natural atmospheric halation behind silhouette from real highlights
     renderVolumetricLightRays(ctx, sourceCanvas, width, height, effectiveLightSource, intensity * 0.4);
   }
@@ -551,5 +588,7 @@ export async function applyAutoSceneEdit(params: {
     editedBlob,
     lightSource: effectiveLightSource,
     usedSubjectMask: meaningfulMask !== null,
+    resolvedSceneId: activeScene,
+    appliedRefinements,
   };
 }

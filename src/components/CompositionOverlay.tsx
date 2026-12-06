@@ -6,6 +6,7 @@ import {
   ZoomOut,
   CheckCircle2,
   Compass,
+  Wand2,
 } from 'lucide-react';
 import { CompositionGuidance, FoodAngleMode } from '../ai/compositionEngine';
 import { SCENE_PRESETS, SceneId } from '../ai/scenePresets';
@@ -73,6 +74,8 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
   }, []);
 
   const preset = SCENE_PRESETS[sceneId];
+  const effectiveSceneId =
+    guidance?.effectiveSceneId ?? (sceneId === 'auto' ? 'portrait' : sceneId);
   const angle = guidance?.angleGuidance;
 
   // Map raw video normalized coords into exact object-cover viewport coords
@@ -100,17 +103,18 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
   const flatOffsetX = angle ? Math.max(-48, Math.min(48, angle.currentGamma * 1.6)) : 0;
   const flatOffsetY = angle ? Math.max(-48, Math.min(48, angle.currentBeta * 1.6)) : 0;
 
-  // Vertical pitch meter position (0° at bottom, 90° at top)
+  // Vertical pitch meter position (0° at bottom, 120° at top to support upward Low-Angle / Canopy shots)
+  const maxGaugeBeta = angle && angle.targetBeta > 90 ? 120 : 95;
   const pitchPercent = angle
-    ? Math.max(0, Math.min(100, (angle.currentBeta / 90) * 100))
+    ? Math.max(0, Math.min(100, (angle.currentBeta / maxGaugeBeta) * 100))
     : 50;
   const targetPitchPercent = angle
-    ? Math.max(0, Math.min(100, (angle.targetBeta / 90) * 100))
+    ? Math.max(0, Math.min(100, (angle.targetBeta / maxGaugeBeta) * 100))
     : 50;
 
   // Compute subtle live volumetric ray preview fan lines from detected sun lock point
   const previewRays: { x2: number; y2: number; opacity: number }[] = [];
-  if (aiEnabled && sceneId === 'light_rays' && mappedLight && guidance) {
+  if (aiEnabled && effectiveSceneId === 'light_rays' && mappedLight && guidance) {
     const ox = clamp01(mappedLight.x) * w;
     const oy = clamp01(mappedLight.y) * h;
     // Direct fan toward opposite lower area (natural diagonal god-ray direction)
@@ -134,7 +138,7 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
     mappedAnchor && mappedTarget && guidance && !guidance.isAligned
       ? { x: mappedAnchor.x * w, y: mappedAnchor.y * h }
       : !guidance?.hasSubject &&
-          sceneId === 'light_rays' &&
+          effectiveSceneId === 'light_rays' &&
           mappedLight &&
           mappedLightTarget &&
           guidance &&
@@ -146,7 +150,7 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
     mappedAnchor && mappedTarget && guidance && !guidance.isAligned
       ? { x: mappedTarget.x * w, y: mappedTarget.y * h }
       : !guidance?.hasSubject &&
-          sceneId === 'light_rays' &&
+          effectiveSceneId === 'light_rays' &&
           mappedLight &&
           mappedLightTarget &&
           guidance &&
@@ -212,8 +216,8 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
             )}
           </defs>
 
-          {/* Subtle Live Volumetric Ray Direction Preview (Light Rays mode) */}
-          {sceneId === 'light_rays' && mappedLight && previewRays.length > 0 && (
+          {/* Subtle Live Volumetric Ray Direction Preview (Light Rays mode or Auto detected Light Rays) */}
+          {effectiveSceneId === 'light_rays' && mappedLight && previewRays.length > 0 && (
             <g>
               {previewRays.map((ray, idx) => (
                 <line
@@ -264,8 +268,8 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
             );
           })()}
 
-          {/* Food Flat-Lay Dual-Crosshair Bubble Level (Pixel-Exact Center) */}
-          {sceneId === 'food' && angle && angle.mode === 'flatlay' && (
+          {/* Flat-Lay Dual-Crosshair Bubble Level (Food or Auto Flat-Lay) */}
+          {angle && angle.mode === 'flatlay' && (
             <g>
               <line
                 x1={w / 2 - 18}
@@ -292,16 +296,16 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
             </g>
           )}
 
-          {/* Food 45° / Hero Horizon Roll Bar */}
-          {sceneId === 'food' && angle && angle.mode !== 'flatlay' && (
+          {/* Horizon Roll Level Bar (Food & Auto modes) */}
+          {angle && angle.mode !== 'flatlay' && (
             <g transform={`rotate(${-Math.max(-25, Math.min(25, angle.currentGamma))}, ${w / 2}, ${h / 2})`}>
               <line
-                x1={w / 2 - 52}
+                x1={w / 2 - 44}
                 y1={h / 2}
-                x2={w / 2 + 52}
+                x2={w / 2 + 44}
                 y2={h / 2}
-                stroke={angle.isRollLevel ? '#34d399' : 'rgba(251, 191, 36, 0.85)'}
-                strokeWidth="1.8"
+                stroke={angle.isRollLevel ? 'rgba(52, 211, 153, 0.7)' : 'rgba(251, 191, 36, 0.85)'}
+                strokeWidth="1.6"
                 strokeDasharray={angle.isRollLevel ? undefined : '5 4'}
               />
             </g>
@@ -343,7 +347,7 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
 
           {/* Canopy Mode Ideal Sun Target Ring (Light Rays without COCO subject) */}
           {!guidance.hasSubject &&
-            sceneId === 'light_rays' &&
+            effectiveSceneId === 'light_rays' &&
             mappedLightTarget &&
             !guidance.isAligned && (
               <div
@@ -412,8 +416,8 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
         </>
       )}
 
-      {/* Right-Side Vertical Pitch Angle Gauge (Food 45° / Hero Mode) */}
-      {aiEnabled && sceneId === 'food' && angle && angle.mode !== 'flatlay' && (
+      {/* Right-Side Vertical Pitch Angle Gauge (Food & AI Auto Scene Angle Assist) */}
+      {aiEnabled && angle && angle.mode !== 'flatlay' && (
         <div className="absolute right-3 top-1/2 flex -translate-y-1/2 flex-col items-center gap-1.5">
           <span className="rounded-md bg-black/65 px-1.5 py-0.5 text-[10px] font-bold text-zinc-200 backdrop-blur-sm">
             {angle.currentBeta}°
@@ -422,8 +426,8 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
             <div
               className="absolute inset-x-0 rounded-full bg-emerald-400/40 ring-1 ring-emerald-400/70"
               style={{
-                bottom: `${Math.max(0, targetPitchPercent - 10)}%`,
-                height: '20%',
+                bottom: `${Math.max(0, Math.min(82, targetPitchPercent - 9))}%`,
+                height: '18%',
               }}
             />
             <div
@@ -444,6 +448,19 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
         className="pointer-events-auto absolute inset-x-0 z-10 flex flex-col items-center gap-2 px-4"
         style={{ top: 'calc(var(--safe-top) + 54px)' }}
       >
+        {/* Auto Scene Detection + Smart Angle Recommendation Badge */}
+        {aiEnabled && sceneId === 'auto' && aiStatus === 'ready' && guidance?.autoScene && (
+          <div className="flex max-w-[min(94vw,380px)] items-center gap-1.5 rounded-full border border-violet-400/40 bg-zinc-950/75 px-3 py-1 text-[11px] font-semibold text-violet-100 shadow-md backdrop-blur-md">
+            <Wand2 className="h-3.5 w-3.5 shrink-0 text-violet-300" />
+            <span className="truncate">Auto: {guidance.autoScene.label}</span>
+            <span className="text-white/30">•</span>
+            <Compass className="h-3 w-3 shrink-0 text-amber-300" />
+            <span className="shrink-0 text-amber-200">
+              {guidance.autoScene.recommendedAngle.label}
+            </span>
+          </div>
+        )}
+
         {/* Food Mode Angle Selector */}
         {sceneId === 'food' && (
           <div className="flex items-center gap-1 rounded-full border border-white/15 bg-black/65 p-1 backdrop-blur-md">
@@ -467,8 +484,8 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
           </div>
         )}
 
-        {/* iOS Sensor Permission Prompt Pill (if needed in Food mode) */}
-        {sceneId === 'food' && orientationPermission === 'prompt' && (
+        {/* iOS Sensor Permission Prompt Pill (in Auto & Food modes) */}
+        {(sceneId === 'food' || sceneId === 'auto') && orientationPermission === 'prompt' && (
           <button
             type="button"
             onClick={onRequestOrientation}
