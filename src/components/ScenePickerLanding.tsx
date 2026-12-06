@@ -9,8 +9,10 @@ import {
   Smartphone,
   ShieldCheck,
   Wand2,
+  RefreshCw,
 } from 'lucide-react';
 import { SCENE_LIST, SceneId } from '../ai/scenePresets';
+import { RemoteVersionInfo } from '../utils/appUpdater';
 
 interface ScenePickerLandingProps {
   selectedScene: SceneId;
@@ -18,6 +20,9 @@ interface ScenePickerLandingProps {
   onStartCamera: () => void;
   isStarting: boolean;
   cameraError: string | null;
+  availableUpdate?: RemoteVersionInfo | null;
+  isUpdating?: boolean;
+  onTriggerUpdate?: () => void;
 }
 
 const SCENE_ICONS: Record<SceneId, React.ReactNode> = {
@@ -34,6 +39,9 @@ export const ScenePickerLanding: React.FC<ScenePickerLandingProps> = ({
   onStartCamera,
   isStarting,
   cameraError,
+  availableUpdate,
+  isUpdating = false,
+  onTriggerUpdate,
 }) => {
   const activePreset = SCENE_LIST.find((s) => s.id === selectedScene) ?? SCENE_LIST[0];
 
@@ -41,31 +49,63 @@ export const ScenePickerLanding: React.FC<ScenePickerLandingProps> = ({
     <div className="flex h-full w-full flex-col bg-zinc-950">
       {/* Scrollable Header & Scene Cards */}
       <div className="safe-top flex-1 overflow-y-auto px-5 pb-4 pt-5">
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-2">
           <div className="flex items-center gap-2.5">
-            <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 to-emerald-400 text-zinc-950 shadow-lg shadow-amber-500/20">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-amber-400 to-emerald-400 text-zinc-950 shadow-lg shadow-amber-500/20">
               <Camera className="h-5 w-5 stroke-[2.3]" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
                 <h1 className="text-lg font-semibold tracking-tight text-white">PuraLens</h1>
-                <span
-                  title={`Build ${__BUILD_TIME__}`}
-                  className="rounded-md bg-white/10 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-amber-300 ring-1 ring-white/15"
+                <button
+                  type="button"
+                  onClick={onTriggerUpdate}
+                  disabled={isUpdating}
+                  title={`Build ${__BUILD_TIME__} — Tap untuk cek & update versi terbaru`}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold transition active:scale-95 disabled:opacity-60 ${
+                    availableUpdate
+                      ? 'bg-emerald-400 text-zinc-950 shadow-sm shadow-emerald-400/40'
+                      : 'bg-white/10 text-amber-300 ring-1 ring-white/15 hover:bg-white/15'
+                  }`}
                 >
-                  v{__APP_VERSION__} • {__BUILD_COMMIT__}
-                </span>
+                  <RefreshCw className={`h-2.5 w-2.5 ${isUpdating ? 'animate-spin' : ''}`} />
+                  {isUpdating
+                    ? 'Updating...'
+                    : availableUpdate
+                      ? `Update v${availableUpdate.version}`
+                      : `v${__APP_VERSION__} • ${__BUILD_COMMIT__}`}
+                </button>
               </div>
               <p className="text-[11px] font-medium tracking-wide text-zinc-400 uppercase">
                 AI Assist Camera • On-Device
               </p>
             </div>
           </div>
-          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
+          <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-300">
             <ShieldCheck className="h-3.5 w-3.5" />
             100% Lokal
           </span>
         </div>
+
+        {/* 1-Tap Update Banner when a newer Netlify deploy is live */}
+        {availableUpdate && onTriggerUpdate && (
+          <button
+            type="button"
+            onClick={onTriggerUpdate}
+            disabled={isUpdating}
+            className="mt-3 flex w-full items-center justify-between gap-2 rounded-2xl border border-emerald-400/50 bg-emerald-500/15 px-3.5 py-2.5 text-left text-xs text-emerald-100 shadow-md transition active:scale-[0.98]"
+          >
+            <div className="flex items-center gap-2">
+              <RefreshCw className={`h-4 w-4 shrink-0 text-emerald-300 ${isUpdating ? 'animate-spin' : ''}`} />
+              <span>
+                Versi baru <strong className="font-mono text-emerald-300">v{availableUpdate.version} • {availableUpdate.commit}</strong> tersedia!
+              </span>
+            </div>
+            <span className="shrink-0 rounded-full bg-emerald-400 px-2.5 py-0.5 text-[11px] font-bold text-zinc-950">
+              {isUpdating ? 'Memuat...' : 'Update'}
+            </span>
+          </button>
+        )}
 
         <div className="mt-5">
           <h2 className="text-2xl font-bold tracking-tight text-white">

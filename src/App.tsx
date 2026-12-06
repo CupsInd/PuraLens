@@ -35,6 +35,11 @@ import { CameraViewfinder } from './components/CameraViewfinder';
 import { CompositionOverlay } from './components/CompositionOverlay';
 import { PhotoPreviewModal } from './components/PhotoPreviewModal';
 import { ScenePickerLanding } from './components/ScenePickerLanding';
+import {
+  checkForAppUpdate,
+  forceHardAppUpdate,
+  RemoteVersionInfo,
+} from './utils/appUpdater';
 
 type AppScreen = 'picker' | 'camera';
 
@@ -67,6 +72,8 @@ export default function App() {
   const [guidance, setGuidance] = useState<CompositionGuidance | null>(null);
   const [videoMetrics, setVideoMetrics] = useState<VideoViewportMetrics | null>(null);
   const [isCapturing, setIsCapturing] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<RemoteVersionInfo | null>(null);
+  const [isUpdating, setIsUpdating] = useState(false);
 
   const [captured, setCaptured] = useState<CapturedSession | null>(null);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
@@ -80,6 +87,36 @@ export default function App() {
   const orientation = useDeviceOrientation();
   const orientationRef = useRef(orientation.reading);
   orientationRef.current = orientation.reading;
+
+  // Automatically check /version.json on load and when returning to the app tab
+  useEffect(() => {
+    let active = true;
+    const runCheck = async () => {
+      const res = await checkForAppUpdate();
+      if (active && res.hasUpdate && res.remote) {
+        setAvailableUpdate(res.remote);
+      }
+    };
+    void runCheck();
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void runCheck();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      active = false;
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, []);
+
+  // 1-tap hard update: unregisters sticky PWA Service Worker, clears app cache, reloads newest deploy
+  const handleTriggerUpdate = useCallback(async () => {
+    if (isUpdating) return;
+    setIsUpdating(true);
+    await forceHardAppUpdate();
+  }, [isUpdating]);
 
   // Start camera & request iOS DeviceOrientation permission directly inside user click gesture
   const handleStartCamera = useCallback(async () => {
@@ -507,6 +544,9 @@ export default function App() {
         onStartCamera={handleStartCamera}
         isStarting={camera.state.isStarting}
         cameraError={camera.state.error}
+        availableUpdate={availableUpdate}
+        isUpdating={isUpdating}
+        onTriggerUpdate={() => void handleTriggerUpdate()}
       />
     );
   }
@@ -566,6 +606,9 @@ export default function App() {
         onOpenLastPhoto={() => {
           if (captured) setShowPreviewModal(true);
         }}
+        availableUpdate={availableUpdate}
+        isUpdating={isUpdating}
+        onTriggerUpdate={() => void handleTriggerUpdate()}
       />
 
       {showPreviewModal && captured && (

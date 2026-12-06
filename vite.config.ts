@@ -34,6 +34,20 @@ function resolveBuildMeta() {
 
 const buildMeta = resolveBuildMeta();
 
+function emitVersionJsonPlugin() {
+  const payload = JSON.stringify(buildMeta, null, 2);
+  return {
+    name: 'puralens-emit-version-json',
+    generateBundle(this: { emitFile: (file: { type: 'asset'; fileName: string; source: string }) => void }) {
+      this.emitFile({
+        type: 'asset',
+        fileName: 'version.json',
+        source: payload,
+      });
+    },
+  };
+}
+
 export default defineConfig({
   define: {
     __APP_VERSION__: JSON.stringify(buildMeta.version),
@@ -41,6 +55,7 @@ export default defineConfig({
     __BUILD_TIME__: JSON.stringify(buildMeta.buildTime),
   },
   plugins: [
+    emitVersionJsonPlugin(),
     react(),
     tailwindcss(),
     VitePWA({
@@ -68,6 +83,8 @@ export default defineConfig({
         skipWaiting: true,
         clientsClaim: true,
         cleanupOutdatedCaches: true,
+        globIgnores: ['**/version.json'],
+        navigateFallbackDenylist: [/^\/version\.json/],
         runtimeCaching: [
           {
             urlPattern: /^https:\/\/cdn\.jsdelivr\.net\/npm\/@mediapipe\/tasks-vision.*/i,

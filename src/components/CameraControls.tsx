@@ -8,6 +8,7 @@ import {
   Eye,
 } from 'lucide-react';
 import { SCENE_LIST, SceneId } from '../ai/scenePresets';
+import { RemoteVersionInfo } from '../utils/appUpdater';
 
 interface CameraControlsProps {
   sceneId: SceneId;
@@ -28,6 +29,9 @@ interface CameraControlsProps {
   onBackToPicker: () => void;
   lastPhotoUrl: string | null;
   onOpenLastPhoto: () => void;
+  availableUpdate?: RemoteVersionInfo | null;
+  isUpdating?: boolean;
+  onTriggerUpdate?: () => void;
 }
 
 const ZOOM_STEPS = [1, 1.5, 2, 3];
@@ -51,6 +55,9 @@ export const CameraControls: React.FC<CameraControlsProps> = ({
   onBackToPicker,
   lastPhotoUrl,
   onOpenLastPhoto,
+  availableUpdate,
+  isUpdating = false,
+  onTriggerUpdate,
 }) => {
   return (
     <>
@@ -68,12 +75,24 @@ export const CameraControls: React.FC<CameraControlsProps> = ({
           Scene
         </button>
 
-        <span
-          title={`Build ${__BUILD_TIME__}`}
-          className="rounded-full bg-black/45 px-2 py-0.5 font-mono text-[10px] font-medium text-zinc-300 ring-1 ring-white/10 backdrop-blur-md"
+        <button
+          type="button"
+          onClick={onTriggerUpdate}
+          disabled={isUpdating}
+          title={`Build ${__BUILD_TIME__} — Tap untuk update versi terbaru`}
+          className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 font-mono text-[10px] font-semibold backdrop-blur-md transition active:scale-95 disabled:opacity-60 ${
+            availableUpdate
+              ? 'bg-emerald-400 text-zinc-950 shadow-md shadow-emerald-400/40'
+              : 'bg-black/50 text-zinc-200 ring-1 ring-white/15'
+          }`}
         >
-          v{__APP_VERSION__} ({__BUILD_COMMIT__})
-        </span>
+          <RefreshCw className={`h-2.5 w-2.5 ${isUpdating ? 'animate-spin' : ''}`} />
+          {isUpdating
+            ? 'Updating'
+            : availableUpdate
+              ? `Update v${availableUpdate.version}`
+              : `v${__APP_VERSION__}`}
+        </button>
 
         <div className="flex items-center gap-2">
           <button
