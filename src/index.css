@@ -18,12 +18,19 @@
   }
 }
 
-.safe-top {
-  padding-top: max(env(safe-area-inset-top), 12px);
+:root {
+  --safe-top: max(env(safe-area-inset-top, 0px), 12px);
+  --safe-bottom: max(env(safe-area-inset-bottom, 0px), 16px);
 }
 
-.safe-bottom {
-  padding-bottom: max(env(safe-area-inset-bottom), 16px);
+@layer utilities {
+  .safe-top {
+    padding-top: var(--safe-top);
+  }
+
+  .safe-bottom {
+    padding-bottom: var(--safe-bottom);
+  }
 }
 
 /* Custom sleek range slider for Before/After & Intensity */

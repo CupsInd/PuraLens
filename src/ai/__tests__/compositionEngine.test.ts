@@ -174,4 +174,42 @@ describe('compositionEngine', () => {
     expect(idealFlat.angleGuidance?.isAngleAligned).toBe(true);
     expect(idealFlat.isAligned).toBe(true);
   });
+
+  it('provides active AI canopy coaching & live score in light_rays mode without a person subject', () => {
+    // Sun well positioned in upper-right corner with sharp leaf gaps
+    const alignedCanopy = computeCompositionGuidance({
+      subjects: [],
+      sceneId: 'light_rays',
+      light: {
+        brightestPoint: { x: 0.78, y: 0.16 },
+        averageLuminance: 0.38,
+        peakLuminance: 0.96,
+        contrastScore: 0.78,
+        hasStrongLightSource: true,
+        gapScore: 0.62,
+      },
+      currentZoom: 1,
+    });
+    expect(alignedCanopy.isAligned).toBe(true);
+    expect(alignedCanopy.score).toBeGreaterThanOrEqual(80);
+    expect(alignedCanopy.telemetry?.length).toBeGreaterThanOrEqual(2);
+
+    // Sun stuck too low in center -> guides user to raise light into upper corner
+    const lowSun = computeCompositionGuidance({
+      subjects: [],
+      sceneId: 'light_rays',
+      light: {
+        brightestPoint: { x: 0.5, y: 0.48 },
+        averageLuminance: 0.42,
+        peakLuminance: 0.94,
+        contrastScore: 0.65,
+        hasStrongLightSource: true,
+        gapScore: 0.4,
+      },
+      currentZoom: 1,
+    });
+    expect(lowSun.isAligned).toBe(false);
+    expect(lowSun.lightTargetPoint).toBeDefined();
+    expect(lowSun.instruction).toContain('atas');
+  });
 });

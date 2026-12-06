@@ -168,9 +168,55 @@ export function gradePixelForScene(
 }
 
 /**
+ * Fast separable 1D box average helper for local contrast / leaf-gap pinhole detection.
+ */
+function computeLocalAverage(
+  src: Float32Array,
+  width: number,
+  height: number,
+  radius: number
+): Float32Array {
+  const total = width * height;
+  const horiz = new Float32Array(total);
+  const out = new Float32Array(total);
+
+  // Horizontal pass
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const x0 = Math.max(0, x - radius);
+      const x1 = Math.min(width - 1, x + radius);
+      let sum = 0;
+      for (let xx = x0; xx <= x1; xx++) {
+        sum += src[row + xx];
+      }
+      horiz[row + x] = sum / (x1 - x0 + 1);
+    }
+  }
+
+  // Vertical pass
+  for (let y = 0; y < height; y++) {
+    const y0 = Math.max(0, y - radius);
+    const y1 = Math.min(height - 1, y + radius);
+    const count = y1 - y0 + 1;
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      let sum = 0;
+      for (let yy = y0; yy <= y1; yy++) {
+        sum += horiz[yy * width + x];
+      }
+      out[row + x] = sum / count;
+    }
+  }
+
+  return out;
+}
+
+/**
  * Pure volumetric radial light-scattering kernel (crepuscular / god-ray marching).
- * Extracts real bright highlights from the photo and scatters them smoothly along the
- * natural light direction toward the brightest zone, naturally occluded by dark objects.
+ * Extracts true sky/sun apertures (suppressing backlit green leaves and bottom ground reflections),
+ * boosts narrow leaf gaps (sela daun) against dark occluders, and marches with high-precision
+ * bilinear sub-pixel sampling so rays stay razor-aligned to leaf silhouettes.
  */
 export function computeVolumetricScattering(
   srcData: Uint8ClampedArray,
@@ -183,25 +229,13 @@ export function computeVolumetricScattering(
   const out = new Uint8ClampedArray(total * 4);
   if (total === 0 || intensity <= 0.02) return out;
 
-  // 1. Find peak luminance to set an adaptive bright-pass threshold
+  // 1. Compute luminance map & foliage-suppressed peak sky luminance
+  const lums = new Float32Array(total);
   let maxLum = 0;
-  for (let i = 0; i < total; i++) {
-    const idx = i * 4;
-    const lum = (0.2126 * srcData[idx] + 0.7152 * srcData[idx + 1] + 0.0722 * srcData[idx + 2]) / 255;
-    if (lum > maxLum) maxLum = lum;
-  }
+  let maxSkyLum = 0;
 
-  const threshold = Math.max(0.56, maxLum * 0.76);
-  const brightR = new Float32Array(total);
-  const brightG = new Float32Array(total);
-  const brightB = new Float32Array(total);
-
-  // 2. Build bright-pass emission map preserving real light color
-  // Attenuate bright ground/floor reflections in the lower frame so rays stream naturally downward from sky/canopy
   for (let y = 0; y < height; y++) {
     const ny = y / height;
-    const skyEmitWeight = ny <= 0.62 ? 1.0 : Math.max(0.08, 1.0 - (ny - 0.62) * 2.5);
-
     for (let x = 0; x < width; x++) {
       const i = y * width + x;
       const idx = i * 4;
@@ -209,86 +243,166 @@ export function computeVolumetricScattering(
       const g = srcData[idx + 1] / 255;
       const b = srcData[idx + 2] / 255;
       const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      lums[i] = lum;
+      if (lum > maxLum) maxLum = lum;
 
-      if (lum > threshold) {
-        const factor =
-          Math.pow((lum - threshold) / Math.max(0.08, 1 - threshold), 1.45) * skyEmitWeight;
-        brightR[i] = (r * 0.82 + 0.18) * factor;
-        brightG[i] = (g * 0.84 + 0.14) * factor;
-        brightB[i] = (b * 0.88 + 0.08) * factor;
+      const isGreenFoliage = g > r * 1.02 && g - b > 0.14 && b < 0.74;
+      if (!isGreenFoliage && ny <= 0.72 && lum > maxSkyLum) {
+        maxSkyLum = lum;
       }
     }
   }
 
-  // 3. Radial volumetric light scattering (36 samples from each pixel toward lightSource)
-  const ox = lightSource.x * width;
-  const oy = lightSource.y * height;
-  const numSamples = 36;
-  const density = 0.88;
-  const decay = 0.945;
-  const exposure = 0.072 * intensity;
+  const effectivePeak = maxSkyLum > 0.45 ? maxSkyLum : maxLum;
+  const threshold = Math.max(0.45, Math.min(0.8, effectivePeak * 0.64));
 
-  const rawR = new Float32Array(total);
-  const rawG = new Float32Array(total);
-  const rawB = new Float32Array(total);
+  // 2. Local luminance context so narrow bright gaps between dark leaves (sela daun) pop cleanly
+  // while huge flat open sky patches don't flood the frame with milky haze
+  const localRadius = Math.max(2, Math.round(Math.min(width, height) * 0.02));
+  const localLum = computeLocalAverage(lums, width, height, localRadius);
+
+  const emitR = new Float32Array(total);
+  const emitG = new Float32Array(total);
+  const emitB = new Float32Array(total);
+
+  const emitCutoffY = Math.max(0.6, Math.min(0.82, lightSource.y + 0.42));
 
   for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      const dx = ((x - ox) / numSamples) * density;
-      const dy = ((y - oy) / numSamples) * density;
+    const ny = y / height;
+    const verticalEmitMask =
+      ny <= emitCutoffY ? 1.0 : Math.max(0.0, 1.0 - (ny - emitCutoffY) * 4.0);
 
-      let sx = x;
-      let sy = y;
-      let illumDecay = 1.0;
+    for (let x = 0; x < width; x++) {
+      const i = y * width + x;
+      const lum = lums[i];
+      if (lum <= threshold || verticalEmitMask <= 0.01) continue;
+
+      const idx = i * 4;
+      const r = srcData[idx] / 255;
+      const g = srcData[idx + 1] / 255;
+      const b = srcData[idx + 2] / 255;
+
+      // Reject backlit green leaves so rays come from true sky/sun gaps, not green leaf surfaces
+      const isGreenFoliage = g > r * 1.02 && g - b > 0.14 && b < 0.74;
+      const greenExcess = Math.max(0, g - Math.max(r, b));
+      const foliagePenalty = isGreenFoliage
+        ? Math.max(0.0, 1.0 - (g - b - 0.14) * 3.4 - greenExcess * 2.5)
+        : 1.0;
+
+      if (foliagePenalty <= 0.02) continue;
+
+      const rawAp = (lum - threshold) / Math.max(0.08, 1 - threshold);
+      const baseAp = Math.pow(rawAp, 1.35) * foliagePenalty * verticalEmitMask;
+
+      // Boost narrow bright apertures surrounded by dark occluders (sela daun / canopy pinholes)
+      const loc = localLum[i];
+      let gapBoost = 1.0;
+      if (loc < 0.7) {
+        gapBoost = 1.0 + (0.7 - loc) * 2.2;
+      } else if (loc > 0.82) {
+        gapBoost = Math.max(0.38, 1.0 - (loc - 0.82) * 3.0);
+      }
+
+      const energy = baseAp * gapBoost;
+      // Warm golden atmospheric sunlight scattering tint (avoids muddy green cast)
+      emitR[i] = Math.min(1, r * 0.48 + 0.52) * energy;
+      emitG[i] = Math.min(1, g * 0.45 + 0.42) * energy;
+      emitB[i] = Math.min(1, b * 0.38 + 0.24) * energy;
+    }
+  }
+
+  // 3. Continuous fine-step bilinear volumetric ray-marching (step <= ~2.2px prevents dotted beads on thin leaf gaps!)
+  const ox = lightSource.x * width;
+  const oy = lightSource.y * height;
+  const maxEdge = Math.max(width, height);
+  const maxMarchDist = maxEdge * 0.52;
+  const radialScale = maxEdge * 0.92;
+  const numSamples = 72;
+  const decay = 0.974;
+  const exposure = 0.082 * intensity;
+
+  const maxX = width - 1;
+  const maxY = height - 1;
+
+  for (let y = 0; y < height; y++) {
+    const row = y * width;
+    for (let x = 0; x < width; x++) {
+      const p = row + x;
+      const vx = x - ox;
+      const vy = y - oy;
+      const dist = Math.hypot(vx, vy);
+
       let accR = 0;
       let accG = 0;
       let accB = 0;
 
-      for (let s = 0; s < numSamples; s++) {
-        sx -= dx;
-        sy -= dy;
-        const ix = Math.round(sx);
-        const iy = Math.round(sy);
-        if (ix >= 0 && ix < width && iy >= 0 && iy < height) {
-          const p = iy * width + ix;
-          accR += brightR[p] * illumDecay;
-          accG += brightG[p] * illumDecay;
-          accB += brightB[p] * illumDecay;
+      if (dist < 0.75) {
+        accR = emitR[p] * 4.0;
+        accG = emitG[p] * 4.0;
+        accB = emitB[p] * 4.0;
+      } else {
+        const marchDist = Math.min(dist * 0.96, maxMarchDist);
+        const stepLen = marchDist / numSamples;
+        const stepX = (vx / dist) * stepLen;
+        const stepY = (vy / dist) * stepLen;
+
+        // Deterministic interleaved gradient noise jitter removes step banding without blurring leaf edges
+        const jitter = (x * 0.06711056 + y * 0.00583715) % 1;
+        let sx = x - stepX * jitter;
+        let sy = y - stepY * jitter;
+        let illumDecay = 1.0;
+
+        for (let s = 0; s < numSamples; s++) {
+          if (sx >= 0 && sx < maxX && sy >= 0 && sy < maxY) {
+            const x0 = sx | 0;
+            const y0 = sy | 0;
+            const fx = sx - x0;
+            const fy = sy - y0;
+            const invFx = 1 - fx;
+            const invFy = 1 - fy;
+
+            const idx00 = y0 * width + x0;
+            const idx10 = idx00 + 1;
+            const idx01 = idx00 + width;
+            const idx11 = idx01 + 1;
+
+            const w00 = invFx * invFy;
+            const w10 = fx * invFy;
+            const w01 = invFx * fy;
+            const w11 = fx * fy;
+
+            const sr =
+              emitR[idx00] * w00 + emitR[idx10] * w10 + emitR[idx01] * w01 + emitR[idx11] * w11;
+            const sg =
+              emitG[idx00] * w00 + emitG[idx10] * w10 + emitG[idx01] * w01 + emitG[idx11] * w11;
+            const sb =
+              emitB[idx00] * w00 + emitB[idx10] * w10 + emitB[idx01] * w01 + emitB[idx11] * w11;
+
+            accR += sr * illumDecay;
+            accG += sg * illumDecay;
+            accB += sb * illumDecay;
+          }
+          sx -= stepX;
+          sy -= stepY;
+          illumDecay *= decay;
         }
-        illumDecay *= decay;
       }
 
-      const p = y * width + x;
-      rawR[p] = accR * exposure;
-      rawG[p] = accG * exposure;
-      rawB[p] = accB * exposure;
-    }
-  }
+      // Natural radial atmospheric falloff & open-sky highlight protection
+      const radialFade = 1 / (1 + Math.pow(dist / radialScale, 1.45));
+      const destLum = lums[p];
+      const skyPreserve = destLum > 0.84 ? Math.max(0.22, 1.0 - (destLum - 0.84) * 4.8) : 1.0;
+      const gain = exposure * radialFade * skyPreserve;
 
-  // 4. Soft 3x3 atmospheric blur pass to eliminate step banding for silky natural haze
-  for (let y = 0; y < height; y++) {
-    for (let x = 0; x < width; x++) {
-      let sr = 0;
-      let sg = 0;
-      let sb = 0;
-      let count = 0;
-      for (let ky = -1; ky <= 1; ky++) {
-        const yy = y + ky;
-        if (yy < 0 || yy >= height) continue;
-        for (let kx = -1; kx <= 1; kx++) {
-          const xx = x + kx;
-          if (xx < 0 || xx >= width) continue;
-          const p = yy * width + xx;
-          sr += rawR[p];
-          sg += rawG[p];
-          sb += rawB[p];
-          count++;
-        }
-      }
-      const outIdx = (y * width + x) * 4;
-      out[outIdx] = clamp255((sr / count) * 255);
-      out[outIdx + 1] = clamp255((sg / count) * 255);
-      out[outIdx + 2] = clamp255((sb / count) * 255);
+      // Soft-knee filmic halation compression so overlapping beams never look harsh or clipped
+      const rr = accR * gain;
+      const rg = accG * gain;
+      const rb = accB * gain;
+
+      const outIdx = p * 4;
+      out[outIdx] = clamp255((rr / (1 + rr * 0.62)) * 255);
+      out[outIdx + 1] = clamp255((rg / (1 + rg * 0.62)) * 255);
+      out[outIdx + 2] = clamp255((rb / (1 + rb * 0.62)) * 255);
       out[outIdx + 3] = 255;
     }
   }
@@ -297,7 +411,7 @@ export function computeVolumetricScattering(
 }
 
 /**
- * Renders natural volumetric light rays scattered from the real bright areas of the photo.
+ * Renders natural volumetric light rays scattered from the real bright sky/leaf gaps of the photo.
  */
 function renderVolumetricLightRays(
   ctx: CanvasRenderingContext2D,
@@ -310,8 +424,8 @@ function renderVolumetricLightRays(
   const k = Math.min(1, Math.max(0, intensity));
   if (k <= 0.05) return;
 
-  // Downsample to ~200px max edge for silky-smooth optical scattering in <40ms on iPhone
-  const maxRayEdge = 200;
+  // 320px max edge + 72 continuous bilinear samples preserves fine leaf gaps with zero dotted stepping
+  const maxRayEdge = 320;
   const scale = Math.min(1, maxRayEdge / Math.max(width, height));
   const rw = Math.max(32, Math.round(width * scale));
   const rh = Math.max(32, Math.round(height * scale));
@@ -329,12 +443,12 @@ function renderVolumetricLightRays(
   const outImage = new ImageData(new Uint8ClampedArray(scattered), rw, rh);
   rayCtx.putImageData(outImage, 0, 0);
 
-  // Composite smoothly with screen blend and high-quality bilinear upscaling (natural atmospheric softness)
+  // Composite smoothly with screen blend and high-quality bilinear upscaling
   ctx.save();
   ctx.globalCompositeOperation = 'screen';
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.globalAlpha = 0.82;
+  ctx.globalAlpha = 0.88;
   ctx.drawImage(rayCanvas, 0, 0, width, height);
   ctx.restore();
 }
@@ -365,10 +479,17 @@ export async function applyAutoSceneEdit(params: {
 
   ctx.drawImage(sourceCanvas, 0, 0, width, height);
 
-  // Detect brightest light source on the captured photo (or use user's tapped light source)
-  const light = analyzeLightFromSource(sourceCanvas, 64, 48);
+  // Detect brightest light source on the captured photo (aspect-matched sampling for precision)
+  const sampleMax = 96;
+  const sampleScale = sampleMax / Math.max(width, height);
+  const light = analyzeLightFromSource(
+    sourceCanvas,
+    Math.max(32, Math.round(width * sampleScale)),
+    Math.max(32, Math.round(height * sampleScale))
+  );
   const effectiveLightSource = customLightSource ?? light.brightestPoint;
-  const meaningfulMask = isMaskMeaningful(subjectMask) ? subjectMask : null;
+  const sceneUsesMask = sceneId === 'portrait' || sceneId === 'silhouette';
+  const meaningfulMask = sceneUsesMask && isMaskMeaningful(subjectMask) ? subjectMask : null;
 
   const imageData = ctx.getImageData(0, 0, width, height);
   const data = imageData.data;

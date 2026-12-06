@@ -46,18 +46,57 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
   const [splitPercent, setSplitPercent] = useState(100);
   const [showCompare, setShowCompare] = useState(false);
   const [savedFeedback, setSavedFeedback] = useState(false);
+  const [imgBounds, setImgBounds] = useState<{
+    offsetX: number;
+    offsetY: number;
+    renderW: number;
+    renderH: number;
+  } | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
 
   const preset = SCENE_PRESETS[sceneId];
   const displayEdited = editedDataUrl ?? originalDataUrl;
   const canAdjustLight = !showCompare && (sceneId === 'light_rays' || sceneId === 'silhouette');
+
+  const measureImageBounds = React.useCallback(() => {
+    const img = imgRef.current;
+    if (!img) return;
+    const rect = img.getBoundingClientRect();
+    if (rect.width === 0 || rect.height === 0 || img.naturalWidth === 0 || img.naturalHeight === 0) {
+      return;
+    }
+    const natRatio = img.naturalWidth / img.naturalHeight;
+    const boxRatio = rect.width / rect.height;
+    let renderW = rect.width;
+    let renderH = rect.height;
+    let offsetX = 0;
+    let offsetY = 0;
+
+    if (natRatio > boxRatio) {
+      renderH = rect.width / natRatio;
+      offsetY = (rect.height - renderH) / 2;
+    } else {
+      renderW = rect.height * natRatio;
+      offsetX = (rect.width - renderW) / 2;
+    }
+    setImgBounds({ offsetX, offsetY, renderW, renderH });
+  }, []);
+
+  React.useEffect(() => {
+    measureImageBounds();
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measureImageBounds());
+    ro.observe(stage);
+    return () => ro.disconnect();
+  }, [measureImageBounds, originalDataUrl]);
 
   const handleImageClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!canAdjustLight || !imgRef.current || isProcessing) return;
     const rect = imgRef.current.getBoundingClientRect();
     if (rect.width === 0 || rect.height === 0) return;
 
-    // Compute exact rendered image bounds inside object-contain
     const natRatio = imgRef.current.naturalWidth / Math.max(1, imgRef.current.naturalHeight);
     const boxRatio = rect.width / rect.height;
     let renderW = rect.width;
@@ -118,6 +157,15 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
     }
   };
 
+  const modeBadgeLabel =
+    sceneId === 'light_rays'
+      ? 'Volumetric Sela-Cahaya Aktif'
+      : sceneId === 'food'
+        ? 'AI Color & Clarity'
+        : usedSubjectMask
+          ? 'AI Subject Mask Aktif'
+          : 'Adaptive Tone & Light';
+
   return (
     <div className="safe-top safe-bottom fixed inset-0 z-40 flex flex-col bg-zinc-950">
       {/* Top Header */}
@@ -160,6 +208,7 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
 
       {/* Main Image Area with Before/After Clip & Tap-to-Aim Light Source */}
       <div
+        ref={stageRef}
         onClick={handleImageClick}
         className={`relative flex-1 overflow-hidden bg-black ${canAdjustLight ? 'cursor-crosshair' : ''}`}
       >
@@ -167,6 +216,7 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
           ref={imgRef}
           src={originalDataUrl}
           alt="Original"
+          onLoad={measureImageBounds}
           className="h-full w-full object-contain select-none"
         />
 
@@ -179,13 +229,27 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
           }}
         />
 
-        {/* Tap-to-Aim Light Source Tip */}
+        {/* Visible Sun Origin Pin on Preview Image (exact object-contain coordinates) */}
+        {canAdjustLight && !isProcessing && lightSource && imgBounds && (
+          <div
+            className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-150"
+            style={{
+              left: `${imgBounds.offsetX + lightSource.x * imgBounds.renderW}px`,
+              top: `${imgBounds.offsetY + lightSource.y * imgBounds.renderH}px`,
+            }}
+          >
+            <div className="flex h-10 w-10 items-center justify-center rounded-full border-2 border-amber-300/95 bg-amber-400/20 shadow-[0_0_16px_rgba(251,191,36,0.65)] backdrop-blur-[1px]">
+              <SunMedium className="h-4 w-4 text-amber-200 drop-shadow" />
+            </div>
+          </div>
+        )}
+
+        {/* Tap-to-Aim Light Source Tip (at bottom so iOS top banners never block it) */}
         {canAdjustLight && !isProcessing && (
-          <div className="pointer-events-none absolute inset-x-0 top-3 flex justify-center">
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-black/65 px-3 py-1 text-[11px] font-medium text-amber-200 ring-1 ring-amber-400/35 backdrop-blur-md">
-              <SunMedium className="h-3.5 w-3.5 text-amber-400" />
-              Tap area langit/cahaya untuk atur arah ray
-              {lightSource ? ` (${Math.round(lightSource.x * 100)}%, ${Math.round(lightSource.y * 100)}%)` : ''}
+          <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-4">
+            <span className="inline-flex items-center gap-1.5 rounded-full bg-black/70 px-3 py-1 text-[11px] font-medium text-amber-200 ring-1 ring-amber-400/40 backdrop-blur-md">
+              <SunMedium className="h-3.5 w-3.5 shrink-0 text-amber-400" />
+              Tap titik matahari / celah langit untuk geser arah ray
             </span>
           </div>
         )}
@@ -237,9 +301,7 @@ export const PhotoPreviewModal: React.FC<PhotoPreviewModalProps> = ({
             <Sparkles className="h-3.5 w-3.5" />
             <span className="font-semibold">AI Auto-Edit: {preset.name}</span>
           </div>
-          <span className="text-[11px] text-zinc-400">
-            {usedSubjectMask ? 'AI Subject Mask Aktif' : 'Adaptive Tone & Light'}
-          </span>
+          <span className="text-[11px] text-zinc-400">{modeBadgeLabel}</span>
         </div>
 
         {/* Intensity Slider */}

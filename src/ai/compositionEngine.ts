@@ -43,6 +43,12 @@ export interface ZoomSuggestion {
   label: string;
 }
 
+export interface TelemetryChip {
+  label: string;
+  value: string;
+  status: 'good' | 'warn' | 'neutral';
+}
+
 export interface CompositionGuidance {
   hasSubject: boolean;
   subjectLabel: string;
@@ -59,17 +65,22 @@ export interface CompositionGuidance {
   secondaryTip?: string;
   zoomSuggestion: ZoomSuggestion;
   lightPoint?: Point2D;
+  /** Ideal upper-corner target for sun/light source when framing canopy/landscape rays */
+  lightTargetPoint?: Point2D;
   angleGuidance?: AngleGuidance;
+  telemetry?: TelemetryChip[];
+  horizonRollDeg?: number;
 }
 
 export interface SmoothingState {
   anchor: Point2D | null;
   target: Point2D | null;
+  lightPoint: Point2D | null;
   alignedFrames: number;
 }
 
 export function createSmoothingState(): SmoothingState {
-  return { anchor: null, target: null, alignedFrames: 0 };
+  return { anchor: null, target: null, lightPoint: null, alignedFrames: 0 };
 }
 
 function emaPoint(prev: Point2D | null, next: Point2D, alpha = 0.35): Point2D {
@@ -78,6 +89,13 @@ function emaPoint(prev: Point2D | null, next: Point2D, alpha = 0.35): Point2D {
     x: prev.x + (next.x - prev.x) * alpha,
     y: prev.y + (next.y - prev.y) * alpha,
   };
+}
+
+function describeLightZone(pt: Point2D): string {
+  const v = pt.y <= 0.36 ? 'Atas' : pt.y <= 0.6 ? 'Tengah' : 'Bawah';
+  const h = pt.x <= 0.38 ? 'Kiri' : pt.x >= 0.62 ? 'Kanan' : 'Tengah';
+  if (h === 'Tengah' && v === 'Tengah') return 'Tengah';
+  return `${h} ${v}`;
 }
 
 const RULE_OF_THIRDS_POINTS: Point2D[] = [
@@ -258,22 +276,156 @@ export function computeCompositionGuidance(params: {
 
   const angleGuidance =
     sceneId === 'food' ? computeFoodAngleGuidance(foodAngleMode, orientation) : undefined;
+  const horizonRollDeg = orientation?.available ? Math.round(orientation.gamma) : undefined;
 
-  // No subject detected yet
+  const smoothedLightPoint =
+    sceneId === 'silhouette' || sceneId === 'light_rays'
+      ? smoothing
+        ? emaPoint(smoothing.lightPoint, light.brightestPoint, 0.28)
+        : light.brightestPoint
+      : undefined;
+
+  if (smoothing && smoothedLightPoint) {
+    smoothing.lightPoint = smoothedLightPoint;
+  }
+
+  const gapScore = light.gapScore ?? 0;
+  const contrastPct = Math.round(light.contrastScore * 100);
+
+  // No COCO/Face subject detected yet
   if (!primary) {
+    // Dedicated AI Canopy / Landscape Light-Rays Guidance (works on trees, windows, architecture!)
+    if (sceneId === 'light_rays' && smoothedLightPoint) {
+      if (!light.hasStrongLightSource) {
+        const lowScore = Math.round(light.contrastScore * 35);
+        return {
+          hasSubject: false,
+          subjectLabel: '',
+          subjectAnchor: { x: 0.5, y: 0.5 },
+          targetPoint: { x: 0.76, y: 0.17 },
+          subjectBox: null,
+          dx: 0,
+          dy: 0,
+          distance: 0,
+          isAligned: false,
+          score: lowScore,
+          instruction: 'Cari sumber cahaya kuat (celah daun / jendela)',
+          zoomSuggestion: { action: 'ideal', label: 'Siap' },
+          lightPoint: smoothedLightPoint,
+          telemetry: [
+            { label: 'Kontras', value: `${contrastPct}%`, status: 'warn' },
+            { label: 'Sela', value: 'Lemah', status: 'warn' },
+          ],
+          horizonRollDeg,
+        };
+      }
+
+      // Guide sun/sky peak into an ideal upper diagonal corner for dramatic crepuscular shafts
+      const lightTarget: Point2D =
+        smoothedLightPoint.x >= 0.5 ? { x: 0.76, y: 0.17 } : { x: 0.24, y: 0.17 };
+      const ldx = lightTarget.x - smoothedLightPoint.x;
+      const ldy = lightTarget.y - smoothedLightPoint.y;
+      const ldist = Math.hypot(ldx, ldy);
+
+      const inUpperZone = smoothedLightPoint.y <= 0.36;
+      const offCenter = smoothedLightPoint.x <= 0.39 || smoothedLightPoint.x >= 0.61;
+      const posOk = (inUpperZone && offCenter) || ldist <= 0.16;
+      const contrastOk = light.contrastScore >= 0.35;
+      const isAligned = posOk && contrastOk;
+
+      const posPts = Math.max(0, 1 - ldist / 0.48) * 45;
+      const contrastPts = Math.min(1, light.contrastScore / 0.7) * 30;
+      const gapPts = Math.min(1, (gapScore + 0.12) / 0.58) * 25;
+      const score = Math.round(Math.min(100, posPts + contrastPts + gapPts));
+
+      let instruction: string;
+      if (isAligned) {
+        instruction =
+          gapScore >= 0.28
+            ? 'Sela Daun & Sudut Sinar Pas! Jepret'
+            : 'Sudut Cahaya Dramatis Pas! Jepret';
+      } else if (!inUpperZone) {
+        instruction = 'Turunkan arah kamera — naikkan cahaya ke atas';
+      } else if (!offCenter) {
+        instruction =
+          smoothedLightPoint.x >= 0.5
+            ? 'Geser kamera ke kiri agar sinar miring'
+            : 'Geser kamera ke kanan agar sinar miring';
+      } else if (!contrastOk) {
+        instruction = 'Cari bayangan lebih gelap agar sinar tegas';
+      } else if (Math.abs(ldx) > Math.abs(ldy)) {
+        instruction =
+          ldx > 0 ? 'Geser kamera sedikit ke kiri' : 'Geser kamera sedikit ke kanan';
+      } else {
+        instruction =
+          ldy < 0 ? 'Turunkan arah kamera sedikit' : 'Dongakkan kamera sedikit';
+      }
+
+      const gapLabel = gapScore >= 0.42 ? 'Tajam' : gapScore >= 0.2 ? 'Cukup' : 'Lebar';
+      return {
+        hasSubject: false,
+        subjectLabel: 'Sela Cahaya',
+        subjectAnchor: smoothedLightPoint,
+        targetPoint: lightTarget,
+        subjectBox: null,
+        dx: ldx,
+        dy: ldy,
+        distance: ldist,
+        isAligned,
+        score,
+        instruction,
+        zoomSuggestion: { action: 'ideal', label: 'Siap' },
+        lightPoint: smoothedLightPoint,
+        lightTargetPoint: lightTarget,
+        telemetry: [
+          { label: 'Sela', value: gapLabel, status: gapScore >= 0.28 ? 'good' : 'neutral' },
+          { label: 'Kontras', value: `${contrastPct}%`, status: contrastOk ? 'good' : 'warn' },
+          {
+            label: 'Sumber',
+            value: describeLightZone(smoothedLightPoint),
+            status: posOk ? 'good' : 'warn',
+          },
+        ],
+        horizonRollDeg,
+      };
+    }
+
     let instruction = 'Arahkan kamera ke subjek utama';
+    const telemetry: TelemetryChip[] = [];
+
     if (sceneId === 'food') {
-      instruction = angleGuidance
-        ? angleGuidance.angleCue
-        : 'Arahkan ke piring atau hidangan';
+      instruction = angleGuidance ? angleGuidance.angleCue : 'Arahkan ke piring atau hidangan';
+      if (angleGuidance) {
+        telemetry.push({
+          label: 'Sudut',
+          value: `${angleGuidance.currentBeta}°`,
+          status: angleGuidance.isAngleAligned ? 'good' : 'warn',
+        });
+      }
+      telemetry.push({ label: 'Subjek', value: 'Mencari...', status: 'neutral' });
     } else if (sceneId === 'silhouette') {
       instruction = light.hasStrongLightSource
-        ? 'Cahaya belakang terdeteksi — masukkan subjek di depannya'
-        : 'Cari latar belakang terang (jendela / langit sore)';
-    } else if (sceneId === 'light_rays') {
-      instruction = light.hasStrongLightSource
-        ? 'Sumber cahaya kontras siap — masukkan subjek ke frame'
-        : 'Arahkan ke area dengan kontras cahaya & bayangan tajam';
+        ? 'Backlight siap — masukkan subjek di depan cahaya'
+        : 'Cari latar belakang terang (jendela / langit)';
+      telemetry.push({
+        label: 'Backlight',
+        value: light.hasStrongLightSource ? 'Kuat' : 'Lemah',
+        status: light.hasStrongLightSource ? 'good' : 'warn',
+      });
+      telemetry.push({
+        label: 'Kontras',
+        value: `${contrastPct}%`,
+        status: light.contrastScore >= 0.4 ? 'good' : 'neutral',
+      });
+    } else {
+      telemetry.push({ label: 'AI Track', value: 'Mencari Wajah', status: 'neutral' });
+      if (horizonRollDeg !== undefined) {
+        telemetry.push({
+          label: 'Level',
+          value: Math.abs(horizonRollDeg) <= 4 ? 'Lurus' : `${horizonRollDeg}°`,
+          status: Math.abs(horizonRollDeg) <= 4 ? 'good' : 'warn',
+        });
+      }
     }
 
     return {
@@ -286,18 +438,17 @@ export function computeCompositionGuidance(params: {
       dy: 0,
       distance: 0,
       isAligned: false,
-      score: 0,
+      score: sceneId === 'silhouette' && light.hasStrongLightSource ? 42 : 0,
       instruction,
       secondaryTip:
         sceneId === 'food' && angleGuidance
-          ? 'Arahkan ke hidangan untuk panduan framing otomatis'
-          : preset.shootingTip,
-      zoomSuggestion: { action: 'ideal', label: 'Siap' },
-      lightPoint:
-        sceneId === 'silhouette' || sceneId === 'light_rays'
-          ? light.brightestPoint
+          ? 'Arahkan ke hidangan untuk framing otomatis'
           : undefined,
+      zoomSuggestion: { action: 'ideal', label: 'Siap' },
+      lightPoint: smoothedLightPoint,
       angleGuidance,
+      telemetry,
+      horizonRollDeg,
     };
   }
 
@@ -315,6 +466,7 @@ export function computeCompositionGuidance(params: {
 
   // Compute ideal target point based on scene
   let rawTarget: Point2D;
+  const activeLight = smoothedLightPoint ?? light.brightestPoint;
   if (sceneId === 'portrait') {
     rawTarget = nearestPoint(rawAnchor, PORTRAIT_TARGETS);
   } else if (sceneId === 'food') {
@@ -326,15 +478,15 @@ export function computeCompositionGuidance(params: {
   } else if (sceneId === 'silhouette') {
     if (light.hasStrongLightSource) {
       rawTarget = {
-        x: Math.min(0.7, Math.max(0.3, light.brightestPoint.x)),
-        y: Math.min(0.62, Math.max(0.32, light.brightestPoint.y + 0.08)),
+        x: Math.min(0.7, Math.max(0.3, activeLight.x)),
+        y: Math.min(0.62, Math.max(0.32, activeLight.y + 0.08)),
       };
     } else {
       rawTarget = { x: 0.5, y: 0.45 };
     }
   } else {
     if (light.hasStrongLightSource) {
-      const targetX = light.brightestPoint.x < 0.5 ? 0.66 : 0.34;
+      const targetX = activeLight.x < 0.5 ? 0.66 : 0.34;
       const targetY = primary.kind === 'face' ? 0.36 : 0.52;
       rawTarget = { x: targetX, y: targetY };
     } else {
@@ -404,7 +556,6 @@ export function computeCompositionGuidance(params: {
   // Human-friendly Indonesian directional / angle cue
   let instruction = 'Komposisi Pas! Tekan Jepret';
   if (sceneId === 'food' && angleGuidance && !angleGuidance.isAngleAligned) {
-    // Prioritize angle correction in Food mode so user gets true angle coaching
     instruction = angleGuidance.angleCue;
   } else if (!posAligned) {
     const absX = Math.abs(dx);
@@ -422,20 +573,20 @@ export function computeCompositionGuidance(params: {
     instruction = 'Sudut & Komposisi Food Pas! Jepret';
   }
 
-  // Secondary context tip
+  // Secondary context tip (kept concise so it never clutters the viewfinder)
   let secondaryTip: string | undefined;
   if (sceneId === 'food' && angleGuidance) {
     secondaryTip = angleGuidance.isAngleAligned
       ? zoomSuggestion.action === 'zoom_in'
         ? 'Dekatkan agar tekstur makanan makin detail'
-        : angleGuidance.angleCue
+        : undefined
       : !posAligned
         ? 'Posisikan hidangan ke lingkaran target'
         : undefined;
   } else if (sceneId === 'silhouette' && !light.hasStrongLightSource) {
-    secondaryTip = 'Tip: Cari latar lebih terang untuk siluet lebih kontras';
+    secondaryTip = 'Cari latar lebih terang agar siluet lebih tegas';
   } else if (sceneId === 'light_rays' && light.contrastScore < 0.35) {
-    secondaryTip = 'Tip: Arahkan ke sisi cahaya miring agar ray lebih dramatis';
+    secondaryTip = 'Arahkan ke sisi cahaya miring agar ray dramatis';
   } else if (sceneId === 'food' && zoomSuggestion.action === 'zoom_in') {
     secondaryTip = 'Dekatkan agar tekstur makanan makin detail';
   }
@@ -456,9 +607,52 @@ export function computeCompositionGuidance(params: {
         : 10;
   const score = Math.round(Math.min(100, posScore + sizeScore + angleOrLightBonus));
 
+  // Build crisp live AI telemetry chips
+  const subjectLabel = primary.kind === 'face' ? 'Wajah' : primary.label;
+  const telemetry: TelemetryChip[] = [
+    {
+      label: sceneId === 'food' ? 'Hidangan' : 'Subjek',
+      value: subjectLabel,
+      status: posAligned ? 'good' : 'neutral',
+    },
+  ];
+
+  if (sceneId === 'food' && angleGuidance) {
+    telemetry.push({
+      label: 'Sudut',
+      value: `${angleGuidance.currentBeta}°`,
+      status: angleGuidance.isAngleAligned ? 'good' : 'warn',
+    });
+  } else if (sceneId === 'light_rays') {
+    telemetry.push({
+      label: 'Kontras',
+      value: `${contrastPct}%`,
+      status: light.contrastScore >= 0.35 ? 'good' : 'warn',
+    });
+    if (gapScore >= 0.2) {
+      telemetry.push({
+        label: 'Sela',
+        value: gapScore >= 0.42 ? 'Tajam' : 'Cukup',
+        status: 'good',
+      });
+    }
+  } else if (sceneId === 'silhouette') {
+    telemetry.push({
+      label: 'Backlight',
+      value: light.hasStrongLightSource ? 'Kuat' : 'Lemah',
+      status: light.hasStrongLightSource ? 'good' : 'warn',
+    });
+  } else {
+    telemetry.push({
+      label: 'Jarak',
+      value: zoomSuggestion.action === 'ideal' ? 'Pas' : zoomSuggestion.label,
+      status: zoomSuggestion.action === 'ideal' ? 'good' : 'warn',
+    });
+  }
+
   return {
     hasSubject: true,
-    subjectLabel: primary.kind === 'face' ? 'Wajah' : primary.label,
+    subjectLabel,
     subjectAnchor,
     targetPoint,
     subjectBox: primary.box,
@@ -470,11 +664,10 @@ export function computeCompositionGuidance(params: {
     instruction,
     secondaryTip,
     zoomSuggestion,
-    lightPoint:
-      sceneId === 'silhouette' || sceneId === 'light_rays'
-        ? light.brightestPoint
-        : undefined,
+    lightPoint: smoothedLightPoint,
     angleGuidance,
+    telemetry,
+    horizonRollDeg,
   };
 }
 

@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Sparkles,
   SunMedium,
@@ -10,6 +10,11 @@ import {
 import { CompositionGuidance, FoodAngleMode } from '../ai/compositionEngine';
 import { SCENE_PRESETS, SceneId } from '../ai/scenePresets';
 import { OrientationPermissionState } from '../camera/useDeviceOrientation';
+import {
+  mapVideoBoxToViewport,
+  mapVideoPointToViewport,
+  VideoViewportMetrics,
+} from '../camera/viewportMapping';
 
 interface CompositionOverlayProps {
   guidance: CompositionGuidance | null;
@@ -22,6 +27,7 @@ interface CompositionOverlayProps {
   onChangeFoodAngleMode: (mode: FoodAngleMode) => void;
   orientationPermission: OrientationPermissionState;
   onRequestOrientation: () => void;
+  videoMetrics: VideoViewportMetrics | null;
 }
 
 const FOOD_ANGLE_OPTIONS: { id: FoodAngleMode; label: string }[] = [
@@ -29,6 +35,10 @@ const FOOD_ANGLE_OPTIONS: { id: FoodAngleMode; label: string }[] = [
   { id: 'flatlay', label: 'Flat-Lay 90°' },
   { id: 'hero', label: 'Hero 0°' },
 ];
+
+function clamp01(v: number): number {
+  return Math.max(0.02, Math.min(0.98, v));
+}
 
 export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
   guidance,
@@ -41,13 +51,54 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
   onChangeFoodAngleMode,
   orientationPermission,
   onRequestOrientation,
+  videoMetrics,
 }) => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const [size, setSize] = useState({ width: 390, height: 844 });
+
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+    const update = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setSize({ width: rect.width, height: rect.height });
+      }
+    };
+    update();
+    if (typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
   const preset = SCENE_PRESETS[sceneId];
   const angle = guidance?.angleGuidance;
 
-  // Flat-lay dual-crosshair offset (clamped to ±12% of screen around center 50,50)
-  const flatOffsetX = angle ? Math.max(-12, Math.min(12, angle.currentGamma * 0.4)) : 0;
-  const flatOffsetY = angle ? Math.max(-12, Math.min(12, angle.currentBeta * 0.4)) : 0;
+  // Map raw video normalized coords into exact object-cover viewport coords
+  const mappedLight = guidance?.lightPoint
+    ? mapVideoPointToViewport(guidance.lightPoint, videoMetrics)
+    : null;
+  const mappedLightTarget = guidance?.lightTargetPoint
+    ? mapVideoPointToViewport(guidance.lightTargetPoint, videoMetrics)
+    : null;
+  const mappedAnchor = guidance?.hasSubject
+    ? mapVideoPointToViewport(guidance.subjectAnchor, videoMetrics)
+    : null;
+  const mappedTarget = guidance?.hasSubject
+    ? mapVideoPointToViewport(guidance.targetPoint, videoMetrics)
+    : null;
+  const mappedBox = guidance?.subjectBox
+    ? mapVideoBoxToViewport(guidance.subjectBox, videoMetrics)
+    : null;
+
+  // Real pixel positions for crisp, undistorted SVG vectors
+  const w = size.width;
+  const h = size.height;
+
+  // Flat-lay dual-crosshair pixel offset (clamped to ±48px around center)
+  const flatOffsetX = angle ? Math.max(-48, Math.min(48, angle.currentGamma * 1.6)) : 0;
+  const flatOffsetY = angle ? Math.max(-48, Math.min(48, angle.currentBeta * 1.6)) : 0;
 
   // Vertical pitch meter position (0° at bottom, 90° at top)
   const pitchPercent = angle
@@ -57,67 +108,185 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
     ? Math.max(0, Math.min(100, (angle.targetBeta / 90) * 100))
     : 50;
 
+  // Compute subtle live volumetric ray preview fan lines from detected sun lock point
+  const previewRays: { x2: number; y2: number; opacity: number }[] = [];
+  if (aiEnabled && sceneId === 'light_rays' && mappedLight && guidance) {
+    const ox = clamp01(mappedLight.x) * w;
+    const oy = clamp01(mappedLight.y) * h;
+    // Direct fan toward opposite lower area (natural diagonal god-ray direction)
+    const targetX = mappedLight.x >= 0.5 ? w * 0.22 : w * 0.78;
+    const targetY = h * 0.78;
+    const baseAngle = Math.atan2(targetY - oy, targetX - ox);
+    const fanAngles = [-0.32, -0.16, 0, 0.16, 0.32];
+    const len = Math.min(w, h) * 0.78;
+    for (let i = 0; i < fanAngles.length; i++) {
+      const a = baseAngle + fanAngles[i];
+      previewRays.push({
+        x2: ox + Math.cos(a) * len,
+        y2: oy + Math.sin(a) * len,
+        opacity: i === 2 ? 0.32 : i === 1 || i === 3 ? 0.22 : 0.13,
+      });
+    }
+  }
+
+  // Guiding vector endpoints (either subject->target OR canopy light->lightTarget)
+  const guideFrom =
+    mappedAnchor && mappedTarget && guidance && !guidance.isAligned
+      ? { x: mappedAnchor.x * w, y: mappedAnchor.y * h }
+      : !guidance?.hasSubject &&
+          sceneId === 'light_rays' &&
+          mappedLight &&
+          mappedLightTarget &&
+          guidance &&
+          !guidance.isAligned
+        ? { x: clamp01(mappedLight.x) * w, y: clamp01(mappedLight.y) * h }
+        : null;
+
+  const guideTo =
+    mappedAnchor && mappedTarget && guidance && !guidance.isAligned
+      ? { x: mappedTarget.x * w, y: mappedTarget.y * h }
+      : !guidance?.hasSubject &&
+          sceneId === 'light_rays' &&
+          mappedLight &&
+          mappedLightTarget &&
+          guidance &&
+          !guidance.isAligned
+        ? { x: clamp01(mappedLightTarget.x) * w, y: clamp01(mappedLightTarget.y) * h }
+        : null;
+
+  const guideDistPx =
+    guideFrom && guideTo ? Math.hypot(guideTo.x - guideFrom.x, guideTo.y - guideFrom.y) : 0;
+
+  const scoreBadgeClass = !guidance
+    ? 'bg-white/15 text-zinc-200'
+    : guidance.isAligned || guidance.score >= 82
+      ? 'bg-emerald-400 text-zinc-950'
+      : guidance.score >= 55
+        ? 'bg-amber-400 text-zinc-950'
+        : 'bg-white/15 text-zinc-200';
+
   return (
-    <div className="pointer-events-none absolute inset-0 overflow-hidden">
+    <div ref={containerRef} className="pointer-events-none absolute inset-0 overflow-hidden">
+      {/* Subtle Emerald Viewfinder Lock Frame when AI Composition is Aligned */}
+      {aiEnabled && guidance?.isAligned && (
+        <div className="pointer-events-none absolute inset-2.5 rounded-3xl border border-emerald-400/45 shadow-[inset_0_0_24px_rgba(52,211,153,0.18)] transition-opacity duration-200" />
+      )}
+
       {/* Rule of Thirds Grid */}
       {showGrid && (
-        <svg className="absolute inset-0 h-full w-full" preserveAspectRatio="none">
-          <line x1="33.33%" y1="0%" x2="33.33%" y2="100%" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
-          <line x1="66.66%" y1="0%" x2="66.66%" y2="100%" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
-          <line x1="0%" y1="33.33%" x2="100%" y2="33.33%" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
-          <line x1="0%" y1="66.66%" x2="100%" y2="66.66%" stroke="rgba(255,255,255,0.22)" strokeWidth="1" />
+        <svg className="absolute inset-0 h-full w-full" viewBox={`0 0 ${w} ${h}`}>
+          <line x1={w / 3} y1={0} x2={w / 3} y2={h} stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
+          <line x1={(w * 2) / 3} y1={0} x2={(w * 2) / 3} y2={h} stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
+          <line x1={0} y1={h / 3} x2={w} y2={h / 3} stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
+          <line x1={0} y1={(h * 2) / 3} x2={w} y2={(h * 2) / 3} stroke="rgba(255,255,255,0.18)" strokeWidth="1" />
         </svg>
       )}
 
-      {/* AI Composition Reticle, Arrow, Light Source & Food Angle HUD */}
+      {/* Crisp Pixel-Accurate Vector Layer (Live Ray Preview, Guiding Arrow, Subject AF Brackets, Horizon) */}
       {aiEnabled && guidance && (
-        <svg className="absolute inset-0 h-full w-full" viewBox="0 0 100 100" preserveAspectRatio="none">
-          {/* Brightest Light Source Indicator for Silhouette & Light Rays */}
-          {guidance.lightPoint && (
+        <svg className="absolute inset-0 h-full w-full" viewBox={`0 0 ${w} ${h}`}>
+          <defs>
+            <marker
+              id="pura-arrow"
+              markerWidth="8"
+              markerHeight="8"
+              refX="6"
+              refY="4"
+              orient="auto"
+            >
+              <path d="M1,1 L7,4 L1,7 Z" fill="#fbbf24" />
+            </marker>
+            {mappedLight && (
+              <linearGradient
+                id="pura-ray-grad"
+                gradientUnits="userSpaceOnUse"
+                x1={clamp01(mappedLight.x) * w}
+                y1={clamp01(mappedLight.y) * h}
+                x2={(mappedLight.x >= 0.5 ? 0.2 : 0.8) * w}
+                y2={0.8 * h}
+              >
+                <stop offset="0%" stopColor="#fde68a" stopOpacity="0.85" />
+                <stop offset="55%" stopColor="#fbbf24" stopOpacity="0.25" />
+                <stop offset="100%" stopColor="#fbbf24" stopOpacity="0" />
+              </linearGradient>
+            )}
+          </defs>
+
+          {/* Subtle Live Volumetric Ray Direction Preview (Light Rays mode) */}
+          {sceneId === 'light_rays' && mappedLight && previewRays.length > 0 && (
             <g>
-              <circle
-                cx={guidance.lightPoint.x * 100}
-                cy={guidance.lightPoint.y * 100}
-                r="4.2"
-                fill="rgba(251, 191, 36, 0.14)"
-                stroke="rgba(251, 191, 36, 0.75)"
-                strokeWidth="0.4"
-                strokeDasharray="1.2 1"
-              />
-              <circle
-                cx={guidance.lightPoint.x * 100}
-                cy={guidance.lightPoint.y * 100}
-                r="1"
-                fill="#fbbf24"
-              />
+              {previewRays.map((ray, idx) => (
+                <line
+                  key={idx}
+                  x1={clamp01(mappedLight.x) * w}
+                  y1={clamp01(mappedLight.y) * h}
+                  x2={ray.x2}
+                  y2={ray.y2}
+                  stroke="url(#pura-ray-grad)"
+                  strokeWidth={idx === 2 ? 2.2 : 1.3}
+                  strokeDasharray="6 6"
+                  opacity={ray.opacity}
+                />
+              ))}
             </g>
           )}
 
-          {/* Food Flat-Lay Dual-Crosshair Bubble Level (Center) */}
+          {/* Crisp Guiding Arrow with Arrowhead */}
+          {guideFrom && guideTo && guideDistPx > 26 && (
+            <line
+              x1={guideFrom.x}
+              y1={guideFrom.y}
+              x2={guideTo.x}
+              y2={guideTo.y}
+              stroke="#fbbf24"
+              strokeWidth="2"
+              strokeDasharray="6 4"
+              markerEnd="url(#pura-arrow)"
+              opacity="0.9"
+            />
+          )}
+
+          {/* Pro Camera Corner-Bracket AF Box around Detected Subject */}
+          {mappedBox && mappedBox.width > 0.03 && mappedBox.height > 0.03 && (() => {
+            const bx = mappedBox.x * w;
+            const by = mappedBox.y * h;
+            const bw = mappedBox.width * w;
+            const bh = mappedBox.height * h;
+            const corner = Math.max(12, Math.min(24, Math.min(bw, bh) * 0.22));
+            const color = guidance.isAligned ? '#34d399' : 'rgba(255,255,255,0.75)';
+            return (
+              <g stroke={color} strokeWidth="2" fill="none" strokeLinecap="round">
+                <path d={`M ${bx} ${by + corner} L ${bx} ${by} L ${bx + corner} ${by}`} />
+                <path d={`M ${bx + bw - corner} ${by} L ${bx + bw} ${by} L ${bx + bw} ${by + corner}`} />
+                <path d={`M ${bx} ${by + bh - corner} L ${bx} ${by + bh} L ${bx + corner} ${by + bh}`} />
+                <path d={`M ${bx + bw - corner} ${by + bh} L ${bx + bw} ${by + bh} L ${bx + bw} ${by + bh - corner}`} />
+              </g>
+            );
+          })()}
+
+          {/* Food Flat-Lay Dual-Crosshair Bubble Level (Pixel-Exact Center) */}
           {sceneId === 'food' && angle && angle.mode === 'flatlay' && (
             <g>
-              {/* Fixed Center Crosshair (White / Green when aligned) */}
               <line
-                x1="46"
-                y1="50"
-                x2="54"
-                y2="50"
+                x1={w / 2 - 18}
+                y1={h / 2}
+                x2={w / 2 + 18}
+                y2={h / 2}
                 stroke={angle.isAngleAligned ? '#34d399' : 'rgba(255,255,255,0.85)'}
-                strokeWidth="0.55"
+                strokeWidth="2"
               />
               <line
-                x1="50"
-                y1="46"
-                x2="50"
-                y2="54"
+                x1={w / 2}
+                y1={h / 2 - 18}
+                x2={w / 2}
+                y2={h / 2 + 18}
                 stroke={angle.isAngleAligned ? '#34d399' : 'rgba(255,255,255,0.85)'}
-                strokeWidth="0.55"
+                strokeWidth="2"
               />
-              {/* Moving Bubble Crosshair */}
               {!angle.isAngleAligned && (
                 <g transform={`translate(${flatOffsetX}, ${flatOffsetY})`}>
-                  <line x1="46.5" y1="50" x2="53.5" y2="50" stroke="#fbbf24" strokeWidth="0.55" />
-                  <line x1="50" y1="46.5" x2="50" y2="53.5" stroke="#fbbf24" strokeWidth="0.55" />
+                  <line x1={w / 2 - 14} y1={h / 2} x2={w / 2 + 14} y2={h / 2} stroke="#fbbf24" strokeWidth="2" />
+                  <line x1={w / 2} y1={h / 2 - 14} x2={w / 2} y2={h / 2 + 14} stroke="#fbbf24" strokeWidth="2" />
                 </g>
               )}
             </g>
@@ -125,80 +294,122 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
 
           {/* Food 45° / Hero Horizon Roll Bar */}
           {sceneId === 'food' && angle && angle.mode !== 'flatlay' && (
-            <g transform={`rotate(${-Math.max(-25, Math.min(25, angle.currentGamma))}, 50, 50)`}>
+            <g transform={`rotate(${-Math.max(-25, Math.min(25, angle.currentGamma))}, ${w / 2}, ${h / 2})`}>
               <line
-                x1="38"
-                y1="50"
-                x2="62"
-                y2="50"
-                stroke={angle.isRollLevel ? '#34d399' : 'rgba(251, 191, 36, 0.8)'}
-                strokeWidth="0.45"
-                strokeDasharray={angle.isRollLevel ? undefined : '1.5 1'}
+                x1={w / 2 - 52}
+                y1={h / 2}
+                x2={w / 2 + 52}
+                y2={h / 2}
+                stroke={angle.isRollLevel ? '#34d399' : 'rgba(251, 191, 36, 0.85)'}
+                strokeWidth="1.8"
+                strokeDasharray={angle.isRollLevel ? undefined : '5 4'}
               />
-            </g>
-          )}
-
-          {/* Subject Bounding Box */}
-          {guidance.hasSubject && guidance.subjectBox && (
-            <rect
-              x={guidance.subjectBox.x * 100}
-              y={guidance.subjectBox.y * 100}
-              width={guidance.subjectBox.width * 100}
-              height={guidance.subjectBox.height * 100}
-              rx="1.2"
-              fill="none"
-              stroke={guidance.isAligned ? 'rgba(52, 211, 153, 0.75)' : 'rgba(255, 255, 255, 0.35)'}
-              strokeWidth="0.35"
-              strokeDasharray={guidance.isAligned ? undefined : '1.5 1.2'}
-            />
-          )}
-
-          {/* Target Reticle */}
-          {guidance.hasSubject && (
-            <g>
-              <circle
-                cx={guidance.targetPoint.x * 100}
-                cy={guidance.targetPoint.y * 100}
-                r={guidance.isAligned ? '4.4' : '3.6'}
-                fill={guidance.isAligned ? 'rgba(52, 211, 153, 0.18)' : 'rgba(255,255,255,0.06)'}
-                stroke={guidance.isAligned ? '#34d399' : '#ffffff'}
-                strokeWidth={guidance.isAligned ? '0.65' : '0.45'}
-              />
-
-              {/* Guiding Line from Subject Anchor -> Target Point */}
-              {!guidance.isAligned && (
-                <>
-                  <line
-                    x1={guidance.subjectAnchor.x * 100}
-                    y1={guidance.subjectAnchor.y * 100}
-                    x2={guidance.targetPoint.x * 100}
-                    y2={guidance.targetPoint.y * 100}
-                    stroke="#fbbf24"
-                    strokeWidth="0.55"
-                    strokeDasharray="1.4 1"
-                  />
-                  <circle
-                    cx={guidance.subjectAnchor.x * 100}
-                    cy={guidance.subjectAnchor.y * 100}
-                    r="1.7"
-                    fill="#fbbf24"
-                    stroke="#09090b"
-                    strokeWidth="0.35"
-                  />
-                </>
-              )}
-
-              {guidance.isAligned && (
-                <circle
-                  cx={guidance.targetPoint.x * 100}
-                  cy={guidance.targetPoint.y * 100}
-                  r="1.4"
-                  fill="#34d399"
-                />
-              )}
             </g>
           )}
         </svg>
+      )}
+
+      {/* Perfectly Circular HTML Reticles (ZERO aspect-ratio oval distortion!) */}
+      {aiEnabled && guidance && (
+        <>
+          {/* Sun / Brightest Light Source Lock Marker */}
+          {mappedLight && (
+            <div
+              className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 transition-all duration-100 ease-out"
+              style={{
+                left: `${clamp01(mappedLight.x) * 100}%`,
+                top: `${clamp01(mappedLight.y) * 100}%`,
+              }}
+            >
+              <div
+                className={`relative flex h-11 w-11 items-center justify-center rounded-full border-2 shadow-lg ${
+                  guidance.isAligned && !guidance.hasSubject
+                    ? 'border-emerald-400 bg-emerald-400/15 shadow-emerald-400/30'
+                    : 'border-amber-400/90 bg-amber-400/15 shadow-amber-400/25'
+                }`}
+              >
+                <span className="absolute inset-0 animate-ping rounded-full border border-amber-300/40" />
+                <SunMedium
+                  className={`h-4 w-4 ${
+                    guidance.isAligned && !guidance.hasSubject ? 'text-emerald-300' : 'text-amber-300'
+                  }`}
+                />
+              </div>
+              <span className="mt-1 block text-center text-[9px] font-bold tracking-wider text-amber-200 uppercase drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]">
+                Cahaya
+              </span>
+            </div>
+          )}
+
+          {/* Canopy Mode Ideal Sun Target Ring (Light Rays without COCO subject) */}
+          {!guidance.hasSubject &&
+            sceneId === 'light_rays' &&
+            mappedLightTarget &&
+            !guidance.isAligned && (
+              <div
+                className="pointer-events-none absolute flex h-10 w-10 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 border-dashed border-white/70 bg-white/5"
+                style={{
+                  left: `${clamp01(mappedLightTarget.x) * 100}%`,
+                  top: `${clamp01(mappedLightTarget.y) * 100}%`,
+                }}
+              >
+                <span className="h-1.5 w-1.5 rounded-full bg-white/80" />
+              </div>
+            )}
+
+          {/* Subject Floating Tag on AF Bracket */}
+          {mappedBox && guidance.subjectLabel && (
+            <div
+              className="pointer-events-none absolute -translate-y-full pb-1"
+              style={{
+                left: `${Math.max(2, Math.min(82, mappedBox.x * 100))}%`,
+                top: `${Math.max(18, mappedBox.y * 100)}%`,
+              }}
+            >
+              <span
+                className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${
+                  guidance.isAligned
+                    ? 'bg-emerald-500/80 text-zinc-950'
+                    : 'bg-black/65 text-zinc-100 ring-1 ring-white/15'
+                }`}
+              >
+                {guidance.subjectLabel}
+              </span>
+            </div>
+          )}
+
+          {/* Subject Target Reticle (Perfectly Round) */}
+          {mappedTarget && (
+            <div
+              className={`pointer-events-none absolute flex -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border-2 transition-all duration-150 ${
+                guidance.isAligned
+                  ? 'h-12 w-12 border-emerald-400 bg-emerald-400/20 shadow-[0_0_16px_rgba(52,211,153,0.5)]'
+                  : 'h-10 w-10 border-white/90 bg-white/5'
+              }`}
+              style={{
+                left: `${clamp01(mappedTarget.x) * 100}%`,
+                top: `${clamp01(mappedTarget.y) * 100}%`,
+              }}
+            >
+              <span
+                className={`h-2.5 w-2.5 rounded-full ${
+                  guidance.isAligned ? 'bg-emerald-400' : 'bg-white/75'
+                }`}
+              />
+            </div>
+          )}
+
+          {/* Subject Anchor Dot (when not aligned) */}
+          {mappedAnchor && !guidance.isAligned && (
+            <div
+              className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 -translate-y-1/2 rounded-full border-2 border-zinc-950 bg-amber-400 shadow"
+              style={{
+                left: `${clamp01(mappedAnchor.x) * 100}%`,
+                top: `${clamp01(mappedAnchor.y) * 100}%`,
+              }}
+            />
+          )}
+        </>
       )}
 
       {/* Right-Side Vertical Pitch Angle Gauge (Food 45° / Hero Mode) */}
@@ -208,7 +419,6 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
             {angle.currentBeta}°
           </span>
           <div className="relative h-36 w-2 rounded-full bg-black/55 ring-1 ring-white/20 backdrop-blur-sm">
-            {/* Ideal Target Zone */}
             <div
               className="absolute inset-x-0 rounded-full bg-emerald-400/40 ring-1 ring-emerald-400/70"
               style={{
@@ -216,7 +426,6 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
                 height: '20%',
               }}
             />
-            {/* Current Pitch Indicator Dot */}
             <div
               className={`absolute left-1/2 h-3.5 w-3.5 -translate-x-1/2 translate-y-1/2 rounded-full border-2 border-zinc-950 shadow transition-all duration-100 ${
                 angle.isAngleAligned ? 'bg-emerald-400' : 'bg-amber-400'
@@ -230,11 +439,14 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
         </div>
       )}
 
-      {/* Top AI Coaching Pill & Food Angle Selector */}
-      <div className="safe-top pointer-events-auto absolute inset-x-0 top-0 flex flex-col items-center gap-2 px-4 pt-14">
+      {/* Top AI Coaching HUD Stack — Strictly Positioned BELOW Top Bar (Zero Overlap!) */}
+      <div
+        className="pointer-events-auto absolute inset-x-0 z-10 flex flex-col items-center gap-2 px-4"
+        style={{ top: 'calc(var(--safe-top) + 54px)' }}
+      >
         {/* Food Mode Angle Selector */}
         {sceneId === 'food' && (
-          <div className="flex items-center gap-1 rounded-full border border-white/15 bg-black/60 p-1 backdrop-blur-md">
+          <div className="flex items-center gap-1 rounded-full border border-white/15 bg-black/65 p-1 backdrop-blur-md">
             {FOOD_ANGLE_OPTIONS.map((opt) => {
               const active = opt.id === foodAngleMode;
               return (
@@ -268,7 +480,7 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
         )}
 
         {aiEnabled && aiStatus === 'loading' && (
-          <div className="flex items-center gap-2 rounded-full border border-white/15 bg-black/65 px-3.5 py-1.5 text-xs font-medium text-zinc-200 backdrop-blur-md">
+          <div className="flex items-center gap-2 rounded-full border border-white/15 bg-black/70 px-3.5 py-1.5 text-xs font-medium text-zinc-200 backdrop-blur-md">
             <span className="h-2 w-2 animate-pulse rounded-full bg-amber-400" />
             Memuat Model AI On-Device...
           </div>
@@ -276,63 +488,77 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
 
         {aiEnabled && aiStatus === 'ready' && guidance && (
           <>
+            {/* Compact Primary AI Director Pill */}
             <div
-              className={`flex items-center gap-2 rounded-full border px-4 py-1.5 text-xs font-semibold shadow-lg backdrop-blur-md transition-colors duration-200 ${
+              className={`flex max-w-[min(92vw,370px)] items-center gap-2 rounded-2xl border px-3.5 py-2 text-xs font-semibold shadow-lg backdrop-blur-md transition-colors duration-200 ${
                 guidance.isAligned
-                  ? 'border-emerald-400/60 bg-emerald-500/25 text-emerald-100'
-                  : 'border-white/15 bg-black/65 text-white'
+                  ? 'border-emerald-400/65 bg-emerald-950/75 text-emerald-100'
+                  : 'border-white/15 bg-zinc-950/75 text-white'
               }`}
             >
               {guidance.isAligned ? (
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-300" />
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
               ) : (
                 <Sparkles className="h-3.5 w-3.5 shrink-0 text-amber-400" />
               )}
-              <span>{guidance.instruction}</span>
-              {guidance.hasSubject && (
+              <span className="leading-snug">{guidance.instruction}</span>
+              {guidance.score > 0 && (
                 <span
-                  className={`ml-1 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                    guidance.isAligned
-                      ? 'bg-emerald-400 text-zinc-950'
-                      : 'bg-white/15 text-zinc-200'
-                  }`}
+                  className={`ml-auto shrink-0 rounded-full px-2 py-0.5 text-[10px] font-bold tabular-nums ${scoreBadgeClass}`}
                 >
                   {guidance.score}
                 </span>
               )}
             </div>
 
-            {/* Secondary Tip or 1-Tap Zoom Suggestion */}
-            <div className="flex flex-wrap items-center justify-center gap-2">
+            {/* Compact Live AI Telemetry Chips + 1-Tap Zoom Suggestion */}
+            <div className="flex max-w-[min(94vw,380px)] flex-wrap items-center justify-center gap-1.5">
               {guidance.hasSubject &&
                 guidance.zoomSuggestion.action !== 'ideal' &&
                 guidance.zoomSuggestion.recommendedZoom && (
                   <button
                     type="button"
                     onClick={() => onApplyZoom(guidance.zoomSuggestion.recommendedZoom!)}
-                    className="flex items-center gap-1.5 rounded-full border border-amber-400/50 bg-amber-400/20 px-3 py-1 text-[11px] font-semibold text-amber-200 backdrop-blur-md active:scale-95"
+                    className="flex items-center gap-1 rounded-full border border-amber-400/55 bg-amber-400/20 px-2.5 py-1 text-[10px] font-semibold text-amber-200 backdrop-blur-md active:scale-95"
                   >
                     {guidance.zoomSuggestion.action === 'zoom_in' ? (
-                      <ZoomIn className="h-3.5 w-3.5" />
+                      <ZoomIn className="h-3 w-3" />
                     ) : (
-                      <ZoomOut className="h-3.5 w-3.5" />
+                      <ZoomOut className="h-3 w-3" />
                     )}
-                    Tap: {guidance.zoomSuggestion.label}
+                    {guidance.zoomSuggestion.label}
                   </button>
                 )}
 
-              {guidance.secondaryTip && (
-                <div className="flex items-center gap-1.5 rounded-full bg-black/55 px-3 py-1 text-[11px] text-zinc-200 backdrop-blur-md">
-                  <SunMedium className="h-3.5 w-3.5 shrink-0 text-amber-300" />
-                  <span>{guidance.secondaryTip}</span>
-                </div>
-              )}
+              {guidance.telemetry?.map((chip) => (
+                <span
+                  key={chip.label}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[10px] font-medium backdrop-blur-md ${
+                    chip.status === 'good'
+                      ? 'border-emerald-400/35 bg-emerald-950/60 text-emerald-200'
+                      : chip.status === 'warn'
+                        ? 'border-amber-400/35 bg-amber-950/60 text-amber-200'
+                        : 'border-white/10 bg-black/55 text-zinc-300'
+                  }`}
+                >
+                  <span className="text-white/55">{chip.label}</span>
+                  <span className="font-semibold">{chip.value}</span>
+                </span>
+              ))}
             </div>
+
+            {/* Concise Secondary Tip (only shown when explicitly relevant) */}
+            {guidance.secondaryTip && (
+              <div className="flex max-w-[min(90vw,340px)] items-center gap-1.5 rounded-full bg-black/55 px-3 py-1 text-[10px] text-zinc-200 backdrop-blur-md">
+                <SunMedium className="h-3 w-3 shrink-0 text-amber-300" />
+                <span className="truncate">{guidance.secondaryTip}</span>
+              </div>
+            )}
           </>
         )}
 
         {!aiEnabled && (
-          <div className="rounded-full bg-black/55 px-3 py-1 text-[11px] text-zinc-300 backdrop-blur-md">
+          <div className="rounded-full bg-black/60 px-3 py-1 text-[11px] text-zinc-300 backdrop-blur-md">
             Mode {preset.shortName} • AI Assist Nonaktif
           </div>
         )}

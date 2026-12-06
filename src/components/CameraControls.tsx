@@ -55,11 +55,14 @@ export const CameraControls: React.FC<CameraControlsProps> = ({
   return (
     <>
       {/* Top Bar */}
-      <div className="safe-top absolute inset-x-0 top-0 z-20 flex items-center justify-between px-4 pt-3">
+      <div
+        className="absolute inset-x-0 top-0 z-20 flex items-center justify-between bg-gradient-to-b from-black/65 via-black/30 to-transparent px-4 pb-3"
+        style={{ paddingTop: 'var(--safe-top)' }}
+      >
         <button
           type="button"
           onClick={onBackToPicker}
-          className="flex items-center gap-1 rounded-full bg-black/50 px-3 py-1.5 text-xs font-medium text-white backdrop-blur-md active:scale-95"
+          className="flex h-9 items-center gap-1 rounded-full bg-black/55 px-3 text-xs font-medium text-white ring-1 ring-white/10 backdrop-blur-md active:scale-95"
         >
           <ChevronLeft className="h-4 w-4" />
           Scene

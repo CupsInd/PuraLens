@@ -14,6 +14,7 @@ import { SCENE_PRESETS, SceneId } from './ai/scenePresets';
 import { sharedVisionEngine, VisionEngineStatus } from './ai/visionEngine';
 import { CapturedFrame, useCamera } from './camera/useCamera';
 import { useDeviceOrientation } from './camera/useDeviceOrientation';
+import { VideoViewportMetrics } from './camera/viewportMapping';
 import { CameraControls } from './components/CameraControls';
 import { CameraViewfinder } from './components/CameraViewfinder';
 import { CompositionOverlay } from './components/CompositionOverlay';
@@ -44,12 +45,14 @@ export default function App() {
   const [liveMoodEnabled, setLiveMoodEnabled] = useState(true);
   const [aiStatus, setAiStatus] = useState<VisionEngineStatus>('idle');
   const [guidance, setGuidance] = useState<CompositionGuidance | null>(null);
+  const [videoMetrics, setVideoMetrics] = useState<VideoViewportMetrics | null>(null);
   const [isCapturing, setIsCapturing] = useState(false);
 
   const [captured, setCaptured] = useState<CapturedSession | null>(null);
   const [showPreviewModal, setShowPreviewModal] = useState(false);
 
   const smoothingRef = useRef(createSmoothingState());
+  const wasAlignedRef = useRef(false);
   const camera = useCamera();
   const orientation = useDeviceOrientation();
   const orientationRef = useRef(orientation.reading);
@@ -86,6 +89,7 @@ export default function App() {
   const handleSelectScene = useCallback((next: SceneId) => {
     setSceneId(next);
     smoothingRef.current = createSmoothingState();
+    wasAlignedRef.current = false;
   }, []);
 
   // Real-time AI Composition, Light & Angle Analysis Loop (~10 FPS throttled)
@@ -106,7 +110,39 @@ export default function App() {
       const video = camera.videoRef.current;
       if (!video || video.readyState < 2 || video.videoWidth === 0) return;
 
-      const light = analyzeLightFromSource(video, 64, 48);
+      // Capture exact video-to-viewport metrics for pixel-accurate object-cover overlay mapping
+      const vw = video.videoWidth;
+      const vh = video.videoHeight;
+      const cw = video.clientWidth;
+      const ch = video.clientHeight;
+      if (cw > 0 && ch > 0) {
+        const nextMetrics: VideoViewportMetrics = {
+          videoWidth: vw,
+          videoHeight: vh,
+          viewportWidth: cw,
+          viewportHeight: ch,
+          digitalZoom: camera.state.supportsHardwareZoom ? 1 : camera.state.zoom,
+          mirrored: camera.state.facingMode === 'user',
+        };
+        setVideoMetrics((prev) =>
+          prev &&
+          prev.videoWidth === nextMetrics.videoWidth &&
+          prev.videoHeight === nextMetrics.videoHeight &&
+          prev.viewportWidth === nextMetrics.viewportWidth &&
+          prev.viewportHeight === nextMetrics.viewportHeight &&
+          prev.digitalZoom === nextMetrics.digitalZoom &&
+          prev.mirrored === nextMetrics.mirrored
+            ? prev
+            : nextMetrics
+        );
+      }
+
+      // Aspect-matched downsampling so portrait & landscape frames analyze light cleanly
+      const sampleScale = 72 / Math.max(vw, vh);
+      const sw = Math.max(24, Math.round(vw * sampleScale));
+      const sh = Math.max(24, Math.round(vh * sampleScale));
+      const light = analyzeLightFromSource(video, sw, sh);
+
       const subjects =
         aiStatus === 'ready'
           ? sharedVisionEngine.detectVideoFrame(video, performance.now())
@@ -122,6 +158,14 @@ export default function App() {
         orientation: orientationRef.current,
       });
 
+      // Subtle tactile feedback when AI composition locks in
+      if (nextGuidance.isAligned && !wasAlignedRef.current) {
+        if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+          navigator.vibrate(10);
+        }
+      }
+      wasAlignedRef.current = nextGuidance.isAligned;
+
       setGuidance(nextGuidance);
     };
 
@@ -131,6 +175,8 @@ export default function App() {
     screen,
     camera.state.isReady,
     camera.state.zoom,
+    camera.state.supportsHardwareZoom,
+    camera.state.facingMode,
     camera.videoRef,
     aiEnabled,
     aiStatus,
@@ -204,9 +250,9 @@ export default function App() {
       });
       setShowPreviewModal(true);
 
-      // Run MediaPipe ImageSegmenter for portrait/silhouette/light_rays masks
+      // Run MediaPipe ImageSegmenter only for portrait/silhouette (light_rays uses volumetric gap-aperture analysis)
       const mask =
-        sceneId === 'silhouette' || sceneId === 'portrait' || sceneId === 'light_rays'
+        sceneId === 'silhouette' || sceneId === 'portrait'
           ? await sharedVisionEngine.segmentSubjectMask(frame.canvas)
           : null;
 
@@ -218,17 +264,24 @@ export default function App() {
   }, [camera, guidance?.score, isCapturing, runAutoEdit, sceneId]);
 
   const handleChangePreviewScene = useCallback(
-    (nextScene: SceneId) => {
+    async (nextScene: SceneId) => {
       if (!captured) return;
       const nextIntensity = SCENE_PRESETS[nextScene].defaultIntensity;
       setCaptured((prev) =>
-        prev ? { ...prev, editSceneId: nextScene, intensity: nextIntensity } : prev
+        prev ? { ...prev, editSceneId: nextScene, intensity: nextIntensity, isProcessing: true } : prev
       );
-      void runAutoEdit(
+
+      let mask = captured.subjectMask;
+      if (!mask && (nextScene === 'silhouette' || nextScene === 'portrait')) {
+        mask = await sharedVisionEngine.segmentSubjectMask(captured.frame.canvas);
+        setCaptured((prev) => (prev ? { ...prev, subjectMask: mask } : prev));
+      }
+
+      await runAutoEdit(
         captured.frame,
         nextScene,
         nextIntensity,
-        captured.subjectMask,
+        mask,
         captured.lightSource
       );
     },
@@ -299,6 +352,7 @@ export default function App() {
         onChangeFoodAngleMode={setFoodAngleMode}
         orientationPermission={orientation.permission}
         onRequestOrientation={() => void orientation.requestPermission()}
+        videoMetrics={videoMetrics}
       />
 
       <CameraControls
