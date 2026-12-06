@@ -1,0 +1,346 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  applyAutoSceneEdit,
+  SubjectMaskData,
+} from './ai/autoEditor';
+import {
+  CompositionGuidance,
+  computeCompositionGuidance,
+  createSmoothingState,
+  FoodAngleMode,
+} from './ai/compositionEngine';
+import { analyzeLightFromSource, Point2D } from './ai/lightAnalyzer';
+import { SCENE_PRESETS, SceneId } from './ai/scenePresets';
+import { sharedVisionEngine, VisionEngineStatus } from './ai/visionEngine';
+import { CapturedFrame, useCamera } from './camera/useCamera';
+import { useDeviceOrientation } from './camera/useDeviceOrientation';
+import { CameraControls } from './components/CameraControls';
+import { CameraViewfinder } from './components/CameraViewfinder';
+import { CompositionOverlay } from './components/CompositionOverlay';
+import { PhotoPreviewModal } from './components/PhotoPreviewModal';
+import { ScenePickerLanding } from './components/ScenePickerLanding';
+
+type AppScreen = 'picker' | 'camera';
+
+interface CapturedSession {
+  frame: CapturedFrame;
+  subjectMask: SubjectMaskData | null;
+  compositionScore: number;
+  editSceneId: SceneId;
+  intensity: number;
+  lightSource: Point2D | null;
+  editedDataUrl: string | null;
+  editedBlob: Blob | null;
+  usedSubjectMask: boolean;
+  isProcessing: boolean;
+}
+
+export default function App() {
+  const [screen, setScreen] = useState<AppScreen>('picker');
+  const [sceneId, setSceneId] = useState<SceneId>('portrait');
+  const [foodAngleMode, setFoodAngleMode] = useState<FoodAngleMode>('45deg');
+  const [aiEnabled, setAiEnabled] = useState(true);
+  const [showGrid, setShowGrid] = useState(true);
+  const [liveMoodEnabled, setLiveMoodEnabled] = useState(true);
+  const [aiStatus, setAiStatus] = useState<VisionEngineStatus>('idle');
+  const [guidance, setGuidance] = useState<CompositionGuidance | null>(null);
+  const [isCapturing, setIsCapturing] = useState(false);
+
+  const [captured, setCaptured] = useState<CapturedSession | null>(null);
+  const [showPreviewModal, setShowPreviewModal] = useState(false);
+
+  const smoothingRef = useRef(createSmoothingState());
+  const camera = useCamera();
+  const orientation = useDeviceOrientation();
+  const orientationRef = useRef(orientation.reading);
+  orientationRef.current = orientation.reading;
+
+  // Start camera & request iOS DeviceOrientation permission directly inside user click gesture
+  const handleStartCamera = useCallback(async () => {
+    void orientation.requestPermission();
+    setScreen('camera');
+    // Wait a tick for <video> element to mount
+    setTimeout(async () => {
+      const ok = await camera.startCamera('environment');
+      if (!ok) {
+        setScreen('picker');
+        return;
+      }
+      setAiStatus('loading');
+      try {
+        await sharedVisionEngine.init();
+        setAiStatus('ready');
+      } catch {
+        setAiStatus('error');
+      }
+    }, 50);
+  }, [camera, orientation]);
+
+  const handleBackToPicker = useCallback(() => {
+    camera.stopCamera();
+    setGuidance(null);
+    setScreen('picker');
+  }, [camera]);
+
+  // Reset smoothing when scene changes
+  const handleSelectScene = useCallback((next: SceneId) => {
+    setSceneId(next);
+    smoothingRef.current = createSmoothingState();
+  }, []);
+
+  // Real-time AI Composition, Light & Angle Analysis Loop (~10 FPS throttled)
+  useEffect(() => {
+    if (screen !== 'camera' || !camera.state.isReady || !aiEnabled || showPreviewModal) {
+      return;
+    }
+
+    let rafId = 0;
+    let lastRun = 0;
+    const intervalMs = 100; // 10 FPS for smooth battery-friendly iPhone inference
+
+    const tick = (now: number) => {
+      rafId = requestAnimationFrame(tick);
+      if (now - lastRun < intervalMs) return;
+      lastRun = now;
+
+      const video = camera.videoRef.current;
+      if (!video || video.readyState < 2 || video.videoWidth === 0) return;
+
+      const light = analyzeLightFromSource(video, 64, 48);
+      const subjects =
+        aiStatus === 'ready'
+          ? sharedVisionEngine.detectVideoFrame(video, performance.now())
+          : [];
+
+      const nextGuidance = computeCompositionGuidance({
+        subjects,
+        sceneId,
+        light,
+        currentZoom: camera.state.zoom,
+        smoothing: smoothingRef.current,
+        foodAngleMode,
+        orientation: orientationRef.current,
+      });
+
+      setGuidance(nextGuidance);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    screen,
+    camera.state.isReady,
+    camera.state.zoom,
+    camera.videoRef,
+    aiEnabled,
+    aiStatus,
+    sceneId,
+    foodAngleMode,
+    showPreviewModal,
+  ]);
+
+  // Run Auto AI Post-Capture Edit whenever captured frame, editSceneId, intensity, or lightSource changes
+  const runAutoEdit = useCallback(
+    async (
+      frame: CapturedFrame,
+      targetScene: SceneId,
+      intensity: number,
+      mask: SubjectMaskData | null,
+      customLightSource?: Point2D | null
+    ) => {
+      setCaptured((prev) => (prev ? { ...prev, isProcessing: true } : prev));
+      try {
+        const result = await applyAutoSceneEdit({
+          sourceCanvas: frame.canvas,
+          sceneId: targetScene,
+          intensityPercent: intensity,
+          subjectMask: mask,
+          customLightSource,
+        });
+        setCaptured((prev) =>
+          prev
+            ? {
+                ...prev,
+                lightSource: result.lightSource,
+                editedDataUrl: result.editedDataUrl,
+                editedBlob: result.editedBlob,
+                usedSubjectMask: result.usedSubjectMask,
+                isProcessing: false,
+              }
+            : prev
+        );
+      } catch (err) {
+        console.error('[App] Auto AI Edit error:', err);
+        setCaptured((prev) => (prev ? { ...prev, isProcessing: false } : prev));
+      }
+    },
+    []
+  );
+
+  // Capture photo -> run AI Subject Segmentation -> auto-apply selected scene edit
+  const handleCapture = useCallback(async () => {
+    if (isCapturing) return;
+    setIsCapturing(true);
+
+    try {
+      const frame = camera.captureFrame();
+      if (!frame) return;
+
+      const defaultIntensity = SCENE_PRESETS[sceneId].defaultIntensity;
+      const score = guidance?.score ?? 0;
+
+      // Immediately open preview modal in "Menerapkan AI Edit..." state
+      setCaptured({
+        frame,
+        subjectMask: null,
+        compositionScore: score,
+        editSceneId: sceneId,
+        intensity: defaultIntensity,
+        lightSource: null,
+        editedDataUrl: null,
+        editedBlob: null,
+        usedSubjectMask: false,
+        isProcessing: true,
+      });
+      setShowPreviewModal(true);
+
+      // Run MediaPipe ImageSegmenter for portrait/silhouette/light_rays masks
+      const mask =
+        sceneId === 'silhouette' || sceneId === 'portrait' || sceneId === 'light_rays'
+          ? await sharedVisionEngine.segmentSubjectMask(frame.canvas)
+          : null;
+
+      setCaptured((prev) => (prev ? { ...prev, subjectMask: mask } : prev));
+      await runAutoEdit(frame, sceneId, defaultIntensity, mask, null);
+    } finally {
+      setIsCapturing(false);
+    }
+  }, [camera, guidance?.score, isCapturing, runAutoEdit, sceneId]);
+
+  const handleChangePreviewScene = useCallback(
+    (nextScene: SceneId) => {
+      if (!captured) return;
+      const nextIntensity = SCENE_PRESETS[nextScene].defaultIntensity;
+      setCaptured((prev) =>
+        prev ? { ...prev, editSceneId: nextScene, intensity: nextIntensity } : prev
+      );
+      void runAutoEdit(
+        captured.frame,
+        nextScene,
+        nextIntensity,
+        captured.subjectMask,
+        captured.lightSource
+      );
+    },
+    [captured, runAutoEdit]
+  );
+
+  const handleChangeIntensity = useCallback(
+    (nextIntensity: number) => {
+      if (!captured) return;
+      setCaptured((prev) => (prev ? { ...prev, intensity: nextIntensity } : prev));
+      void runAutoEdit(
+        captured.frame,
+        captured.editSceneId,
+        nextIntensity,
+        captured.subjectMask,
+        captured.lightSource
+      );
+    },
+    [captured, runAutoEdit]
+  );
+
+  const handleChangeLightSource = useCallback(
+    (nextPoint: Point2D) => {
+      if (!captured) return;
+      setCaptured((prev) => (prev ? { ...prev, lightSource: nextPoint } : prev));
+      void runAutoEdit(
+        captured.frame,
+        captured.editSceneId,
+        captured.intensity,
+        captured.subjectMask,
+        nextPoint
+      );
+    },
+    [captured, runAutoEdit]
+  );
+
+  if (screen === 'picker') {
+    return (
+      <ScenePickerLanding
+        selectedScene={sceneId}
+        onSelectScene={handleSelectScene}
+        onStartCamera={handleStartCamera}
+        isStarting={camera.state.isStarting}
+        cameraError={camera.state.error}
+      />
+    );
+  }
+
+  return (
+    <main className="relative h-full w-full overflow-hidden bg-black select-none">
+      <CameraViewfinder
+        videoRef={camera.videoRef}
+        sceneId={sceneId}
+        zoom={camera.state.zoom}
+        supportsHardwareZoom={camera.state.supportsHardwareZoom}
+        facingMode={camera.state.facingMode}
+        liveMoodEnabled={liveMoodEnabled}
+      />
+
+      <CompositionOverlay
+        guidance={guidance}
+        sceneId={sceneId}
+        aiEnabled={aiEnabled}
+        showGrid={showGrid}
+        aiStatus={aiStatus}
+        onApplyZoom={(z) => void camera.setZoom(z)}
+        foodAngleMode={foodAngleMode}
+        onChangeFoodAngleMode={setFoodAngleMode}
+        orientationPermission={orientation.permission}
+        onRequestOrientation={() => void orientation.requestPermission()}
+      />
+
+      <CameraControls
+        sceneId={sceneId}
+        onSelectScene={handleSelectScene}
+        zoom={camera.state.zoom}
+        maxZoom={camera.state.maxZoom}
+        onSelectZoom={(z) => void camera.setZoom(z)}
+        aiEnabled={aiEnabled}
+        onToggleAi={() => setAiEnabled((v) => !v)}
+        showGrid={showGrid}
+        onToggleGrid={() => setShowGrid((v) => !v)}
+        liveMoodEnabled={liveMoodEnabled}
+        onToggleLiveMood={() => setLiveMoodEnabled((v) => !v)}
+        isAligned={guidance?.isAligned ?? false}
+        isCapturing={isCapturing}
+        onCapture={() => void handleCapture()}
+        onFlipCamera={() => void camera.toggleFacingMode()}
+        onBackToPicker={handleBackToPicker}
+        lastPhotoUrl={captured?.editedDataUrl ?? captured?.frame.originalDataUrl ?? null}
+        onOpenLastPhoto={() => {
+          if (captured) setShowPreviewModal(true);
+        }}
+      />
+
+      {showPreviewModal && captured && (
+        <PhotoPreviewModal
+          originalDataUrl={captured.frame.originalDataUrl}
+          editedDataUrl={captured.editedDataUrl}
+          editedBlob={captured.editedBlob}
+          sceneId={captured.editSceneId}
+          intensity={captured.intensity}
+          compositionScore={captured.compositionScore}
+          isProcessing={captured.isProcessing}
+          usedSubjectMask={captured.usedSubjectMask}
+          lightSource={captured.lightSource}
+          onChangeLightSource={handleChangeLightSource}
+          onChangeScene={handleChangePreviewScene}
+          onChangeIntensity={handleChangeIntensity}
+          onRetake={() => setShowPreviewModal(false)}
+        />
+      )}
+    </main>
+  );
+}
