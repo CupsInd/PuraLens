@@ -45,7 +45,7 @@ export class VisionEngine {
           FaceDetector.createFromOptions(vision, {
             baseOptions: { modelAssetPath: FACE_MODEL_URL, delegate },
             runningMode: 'VIDEO',
-            minDetectionConfidence: 0.45,
+            minDetectionConfidence: 0.4,
           });
 
         const createObject = async (delegate: 'GPU' | 'CPU') =>
@@ -98,10 +98,11 @@ export class VisionEngine {
     if (this.faceDetector) {
       try {
         const faceRes = this.faceDetector.detectForVideo(video, timestampMs);
+        const faces: DetectedSubject[] = [];
         for (const det of faceRes.detections) {
           if (!det.boundingBox) continue;
           const b = det.boundingBox;
-          results.push({
+          faces.push({
             kind: 'face',
             label: 'Wajah',
             score: det.categories[0]?.score ?? 0.85,
@@ -113,6 +114,9 @@ export class VisionEngine {
             },
           });
         }
+        // Sort left-to-right for stable multi-face numbering (#1, #2, ...)
+        faces.sort((a, b) => a.box.x - b.box.x);
+        results.push(...faces);
       } catch {
         // Ignore transient frame errors during camera switch
       }

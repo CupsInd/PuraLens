@@ -94,6 +94,14 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
   const mappedBox = guidance?.subjectBox
     ? mapVideoBoxToViewport(guidance.subjectBox, videoMetrics)
     : null;
+  const mappedFaceBoxes =
+    guidance?.faceBoxes && guidance.faceBoxes.length >= 2 && effectiveSceneId === 'portrait'
+      ? guidance.faceBoxes.map((fb) => ({
+          raw: fb,
+          mapped: mapVideoBoxToViewport(fb, videoMetrics),
+          isEdgeClipped: fb.x < 0.05 || fb.x + fb.width > 0.95 || fb.y < 0.04,
+        }))
+      : null;
 
   // Real pixel positions for crisp, undistorted SVG vectors
   const w = size.width;
@@ -250,23 +258,75 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
             />
           )}
 
-          {/* Pro Camera Corner-Bracket AF Box around Detected Subject */}
-          {mappedBox && mappedBox.width > 0.03 && mappedBox.height > 0.03 && (() => {
-            const bx = mappedBox.x * w;
-            const by = mappedBox.y * h;
-            const bw = mappedBox.width * w;
-            const bh = mappedBox.height * h;
-            const corner = Math.max(12, Math.min(24, Math.min(bw, bh) * 0.22));
-            const color = guidance.isAligned ? '#34d399' : 'rgba(255,255,255,0.75)';
-            return (
-              <g stroke={color} strokeWidth="2" fill="none" strokeLinecap="round">
-                <path d={`M ${bx} ${by + corner} L ${bx} ${by} L ${bx + corner} ${by}`} />
-                <path d={`M ${bx + bw - corner} ${by} L ${bx + bw} ${by} L ${bx + bw} ${by + corner}`} />
-                <path d={`M ${bx} ${by + bh - corner} L ${bx} ${by + bh} L ${bx + corner} ${by + bh}`} />
-                <path d={`M ${bx + bw - corner} ${by + bh} L ${bx + bw} ${by + bh} L ${bx + bw} ${by + bh - corner}`} />
-              </g>
-            );
-          })()}
+          {/* Multi-Face Portrait AF Corner Brackets (one per face + subtle group guide) */}
+          {mappedFaceBoxes ? (
+            <g>
+              {/* Subtle Group Framing Outline */}
+              {mappedBox && mappedBox.width > 0.03 && mappedBox.height > 0.03 && (
+                <rect
+                  x={mappedBox.x * w}
+                  y={mappedBox.y * h}
+                  width={mappedBox.width * w}
+                  height={mappedBox.height * h}
+                  rx="10"
+                  fill="none"
+                  stroke={
+                    guidance.hasEdgeClippedFace
+                      ? 'rgba(251, 191, 36, 0.45)'
+                      : guidance.isAligned
+                        ? 'rgba(52, 211, 153, 0.4)'
+                        : 'rgba(255, 255, 255, 0.25)'
+                  }
+                  strokeWidth="1.2"
+                  strokeDasharray="5 5"
+                />
+              )}
+
+              {/* Individual Face AF Brackets */}
+              {mappedFaceBoxes.map((face, idx) => {
+                const bx = face.mapped.x * w;
+                const by = face.mapped.y * h;
+                const bw = face.mapped.width * w;
+                const bh = face.mapped.height * h;
+                if (bw < 12 || bh < 12) return null;
+                const corner = Math.max(8, Math.min(18, Math.min(bw, bh) * 0.26));
+                const color = face.isEdgeClipped
+                  ? '#fbbf24'
+                  : guidance.isAligned
+                    ? '#34d399'
+                    : 'rgba(255,255,255,0.88)';
+                return (
+                  <g key={idx} stroke={color} strokeWidth="2.2" fill="none" strokeLinecap="round">
+                    <path d={`M ${bx} ${by + corner} L ${bx} ${by} L ${bx + corner} ${by}`} />
+                    <path d={`M ${bx + bw - corner} ${by} L ${bx + bw} ${by} L ${bx + bw} ${by + corner}`} />
+                    <path d={`M ${bx} ${by + bh - corner} L ${bx} ${by + bh} L ${bx + corner} ${by + bh}`} />
+                    <path d={`M ${bx + bw - corner} ${by + bh} L ${bx + bw} ${by + bh} L ${bx + bw} ${by + bh - corner}`} />
+                  </g>
+                );
+              })}
+            </g>
+          ) : (
+            /* Single Subject Pro Camera Corner-Bracket AF Box */
+            mappedBox &&
+            mappedBox.width > 0.03 &&
+            mappedBox.height > 0.03 &&
+            (() => {
+              const bx = mappedBox.x * w;
+              const by = mappedBox.y * h;
+              const bw = mappedBox.width * w;
+              const bh = mappedBox.height * h;
+              const corner = Math.max(12, Math.min(24, Math.min(bw, bh) * 0.22));
+              const color = guidance.isAligned ? '#34d399' : 'rgba(255,255,255,0.75)';
+              return (
+                <g stroke={color} strokeWidth="2" fill="none" strokeLinecap="round">
+                  <path d={`M ${bx} ${by + corner} L ${bx} ${by} L ${bx + corner} ${by}`} />
+                  <path d={`M ${bx + bw - corner} ${by} L ${bx + bw} ${by} L ${bx + bw} ${by + corner}`} />
+                  <path d={`M ${bx} ${by + bh - corner} L ${bx} ${by + bh} L ${bx + corner} ${by + bh}`} />
+                  <path d={`M ${bx + bw - corner} ${by + bh} L ${bx + bw} ${by + bh} L ${bx + bw} ${by + bh - corner}`} />
+                </g>
+              );
+            })()
+          )}
 
           {/* Flat-Lay Dual-Crosshair Bubble Level (Food or Auto Flat-Lay) */}
           {angle && angle.mode === 'flatlay' && (
@@ -361,25 +421,51 @@ export const CompositionOverlay: React.FC<CompositionOverlayProps> = ({
               </div>
             )}
 
-          {/* Subject Floating Tag on AF Bracket */}
-          {mappedBox && guidance.subjectLabel && (
-            <div
-              className="pointer-events-none absolute -translate-y-full pb-1"
-              style={{
-                left: `${Math.max(2, Math.min(82, mappedBox.x * 100))}%`,
-                top: `${Math.max(18, mappedBox.y * 100)}%`,
-              }}
-            >
-              <span
-                className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${
-                  guidance.isAligned
-                    ? 'bg-emerald-500/80 text-zinc-950'
-                    : 'bg-black/65 text-zinc-100 ring-1 ring-white/15'
-                }`}
+          {/* Multi-Face Floating Number Tags (#1, #2, ...) or Single Subject Tag */}
+          {mappedFaceBoxes ? (
+            mappedFaceBoxes.map((face, idx) => (
+              <div
+                key={idx}
+                className="pointer-events-none absolute -translate-y-full pb-1"
+                style={{
+                  left: `${Math.max(2, Math.min(90, face.mapped.x * 100))}%`,
+                  top: `${Math.max(16, face.mapped.y * 100)}%`,
+                }}
               >
-                {guidance.subjectLabel}
-              </span>
-            </div>
+                <span
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-bold backdrop-blur-sm ${
+                    face.isEdgeClipped
+                      ? 'bg-amber-400/90 text-zinc-950'
+                      : guidance.isAligned
+                        ? 'bg-emerald-500/85 text-zinc-950'
+                        : 'bg-black/70 text-white ring-1 ring-white/20'
+                  }`}
+                >
+                  #{idx + 1}
+                </span>
+              </div>
+            ))
+          ) : (
+            mappedBox &&
+            guidance.subjectLabel && (
+              <div
+                className="pointer-events-none absolute -translate-y-full pb-1"
+                style={{
+                  left: `${Math.max(2, Math.min(82, mappedBox.x * 100))}%`,
+                  top: `${Math.max(18, mappedBox.y * 100)}%`,
+                }}
+              >
+                <span
+                  className={`rounded-md px-1.5 py-0.5 text-[10px] font-semibold backdrop-blur-sm ${
+                    guidance.isAligned
+                      ? 'bg-emerald-500/80 text-zinc-950'
+                      : 'bg-black/65 text-zinc-100 ring-1 ring-white/15'
+                  }`}
+                >
+                  {guidance.subjectLabel}
+                </span>
+              </div>
+            )
           )}
 
           {/* Subject Target Reticle (Perfectly Round) */}

@@ -82,6 +82,12 @@ export interface CompositionGuidance {
   effectiveSceneId?: ConcreteSceneId;
   /** Scene-tailored shooting angle recommendation */
   recommendedAngle?: AngleRecommendation;
+  /** All detected faces (sorted left-to-right) for multi-face portrait AF brackets */
+  faceBoxes?: NormalizedBox[];
+  /** Number of faces currently detected */
+  faceCount?: number;
+  /** True if any face in a multi-face portrait is dangerously close to a frame edge */
+  hasEdgeClippedFace?: boolean;
 }
 
 export interface SmoothingState {
@@ -677,23 +683,74 @@ export function computeCompositionGuidance(params: {
     };
   }
 
-  // Anchor point on subject: eye line for face, center for objects/food
-  const rawAnchor: Point2D =
-    primary.kind === 'face'
-      ? {
-          x: primary.box.x + primary.box.width * 0.5,
-          y: primary.box.y + primary.box.height * 0.38,
-        }
-      : {
-          x: primary.box.x + primary.box.width * 0.5,
-          y: primary.box.y + primary.box.height * 0.5,
-        };
+  // Detect all faces (sorted left-to-right) for Multi-Face Portrait Assist
+  const detectedFaces = subjects
+    .filter((s) => s.kind === 'face')
+    .sort((a, b) => a.box.x - b.box.x);
+  const faceBoxes = detectedFaces.map((f) => f.box);
+  const faceCount = detectedFaces.length;
+  const isMultiFace = activeScene === 'portrait' && faceCount >= 2;
+
+  // Compute group bounding box & edge-clipping check when 2+ faces are detected
+  let activeSubjectBox: NormalizedBox = primary.box;
+  let hasEdgeClippedFace = false;
+  let clippedLeft = false;
+  let clippedRight = false;
+  let clippedTop = false;
+
+  if (isMultiFace) {
+    let minX = 1;
+    let minY = 1;
+    let maxX = 0;
+    let maxY = 0;
+    for (const fb of faceBoxes) {
+      if (fb.x < minX) minX = fb.x;
+      if (fb.y < minY) minY = fb.y;
+      if (fb.x + fb.width > maxX) maxX = fb.x + fb.width;
+      if (fb.y + fb.height > maxY) maxY = fb.y + fb.height;
+      if (fb.x < 0.05) clippedLeft = true;
+      if (fb.x + fb.width > 0.95) clippedRight = true;
+      if (fb.y < 0.04) clippedTop = true;
+    }
+    hasEdgeClippedFace = clippedLeft || clippedRight || clippedTop;
+    activeSubjectBox = {
+      x: minX,
+      y: minY,
+      width: Math.max(0.01, maxX - minX),
+      height: Math.max(0.01, maxY - minY),
+    };
+  }
+
+  // Anchor point: group eye-line center for multi-face, eye-line for single face, center for objects/food
+  let rawAnchor: Point2D;
+  if (isMultiFace) {
+    let avgEyeY = 0;
+    for (const fb of faceBoxes) {
+      avgEyeY += fb.y + fb.height * 0.38;
+    }
+    avgEyeY /= faceBoxes.length;
+    rawAnchor = {
+      x: activeSubjectBox.x + activeSubjectBox.width * 0.5,
+      y: avgEyeY,
+    };
+  } else if (primary.kind === 'face') {
+    rawAnchor = {
+      x: primary.box.x + primary.box.width * 0.5,
+      y: primary.box.y + primary.box.height * 0.38,
+    };
+  } else {
+    rawAnchor = {
+      x: primary.box.x + primary.box.width * 0.5,
+      y: primary.box.y + primary.box.height * 0.5,
+    };
+  }
 
   // Compute ideal target point based on active concrete scene
   let rawTarget: Point2D;
   const activeLight = smoothedLightPoint ?? light.brightestPoint;
   if (activeScene === 'portrait') {
-    rawTarget = nearestPoint(rawAnchor, PORTRAIT_TARGETS);
+    // Group portraits frame best horizontally centered with group eye-line on upper third
+    rawTarget = isMultiFace ? { x: 0.5, y: 0.36 } : nearestPoint(rawAnchor, PORTRAIT_TARGETS);
   } else if (activeScene === 'food') {
     rawTarget =
       activeFoodAngleMode === 'flatlay'
@@ -730,14 +787,14 @@ export function computeCompositionGuidance(params: {
   const dy = targetPoint.y - subjectAnchor.y;
   const distance = Math.hypot(dx, dy);
 
-  const alignThreshold = 0.075;
-  const posAligned = distance <= alignThreshold;
+  const alignThreshold = isMultiFace ? 0.085 : 0.075;
+  const posAligned = distance <= alignThreshold && !hasEdgeClippedFace;
   const isAligned =
     (activeScene === 'food' || isAutoMode) && angleGuidance
       ? posAligned && angleGuidance.isAngleAligned
       : posAligned;
 
-  // Zoom suggestion from subject size relative to scene's ideal range
+  // Zoom suggestion from subject size relative to scene's ideal range (or group width for multi-face)
   const [minH, maxH] = preset.idealHeightRange;
   const sizeMetric =
     activeScene === 'food'
@@ -745,7 +802,22 @@ export function computeCompositionGuidance(params: {
       : primary.box.height;
 
   let zoomSuggestion: ZoomSuggestion = { action: 'ideal', label: 'Jarak Ideal' };
-  if (sizeMetric < minH) {
+  if (isMultiFace) {
+    const maxFaceH = Math.max(...faceBoxes.map((b) => b.height));
+    const tooWideOrClipped = activeSubjectBox.width > 0.84 || hasEdgeClippedFace;
+    if (tooWideOrClipped) {
+      zoomSuggestion =
+        currentZoom > 1.1
+          ? { action: 'zoom_out', recommendedZoom: 1, label: 'Zoom ke 1x' }
+          : { action: 'zoom_out', label: 'Mundur sedikit' };
+    } else if (maxFaceH < 0.14 && activeSubjectBox.width < 0.42) {
+      const needed = Math.min(2, Math.max(1.5, Math.round(currentZoom * 1.5 * 2) / 2));
+      zoomSuggestion =
+        needed > currentZoom + 0.25
+          ? { action: 'zoom_in', recommendedZoom: needed, label: `Zoom ke ${needed}x` }
+          : { action: 'zoom_in', label: 'Dekatkan kamera' };
+    }
+  } else if (sizeMetric < minH) {
     const needed = Math.min(
       3,
       Math.max(1.5, Math.round((minH / Math.max(sizeMetric, 0.08)) * currentZoom * 2) / 2)
@@ -777,9 +849,25 @@ export function computeCompositionGuidance(params: {
     }
   }
 
-  // Human-friendly Indonesian directional / angle cue
-  let instruction = 'Komposisi Pas! Tekan Jepret';
-  if ((activeScene === 'food' || isAutoMode) && angleGuidance && !angleGuidance.isAngleAligned) {
+  // Human-friendly Indonesian directional / angle / multi-face cue
+  let instruction = isMultiFace
+    ? `${faceCount} Wajah Pas! Tekan Jepret`
+    : 'Komposisi Pas! Tekan Jepret';
+
+  if (isMultiFace && hasEdgeClippedFace) {
+    if (clippedLeft && clippedRight) {
+      instruction =
+        currentZoom > 1.1
+          ? 'Wajah mepet tepi — Zoom out ke 1x'
+          : 'Wajah mepet tepi — mundur sedikit agar semua masuk';
+    } else if (clippedLeft) {
+      instruction = 'Wajah kiri mepet — geser kamera ke kiri';
+    } else if (clippedRight) {
+      instruction = 'Wajah kanan mepet — geser kamera ke kanan';
+    } else {
+      instruction = 'Wajah terlalu atas — dongakkan kamera sedikit';
+    }
+  } else if ((activeScene === 'food' || isAutoMode) && angleGuidance && !angleGuidance.isAngleAligned) {
     instruction = angleGuidance.angleCue;
   } else if (!posAligned) {
     const absX = Math.abs(dx);
@@ -795,13 +883,17 @@ export function computeCompositionGuidance(params: {
     }
   } else if (activeScene === 'food' && angleGuidance?.isAngleAligned) {
     instruction = 'Sudut & Komposisi Food Pas! Jepret';
+  } else if (isMultiFace && isAutoMode && angleGuidance?.isAngleAligned) {
+    instruction = `${faceCount} Wajah & Angle Pas! Jepret`;
   } else if (isAutoMode && angleGuidance?.isAngleAligned) {
     instruction = `Angle ${recommendedAngle.label} & Komposisi Pas! Jepret`;
   }
 
   // Secondary context tip (kept concise so it never clutters the viewfinder)
   let secondaryTip: string | undefined;
-  if (activeScene === 'food' && angleGuidance) {
+  if (isMultiFace && hasEdgeClippedFace) {
+    secondaryTip = 'Beri ruang di kiri & kanan agar semua wajah utuh';
+  } else if (activeScene === 'food' && angleGuidance) {
     secondaryTip = angleGuidance.isAngleAligned
       ? zoomSuggestion.action === 'zoom_in'
         ? 'Dekatkan agar tekstur makanan makin detail'
@@ -831,17 +923,30 @@ export function computeCompositionGuidance(params: {
           ? 10
           : light.contrastScore * 10
         : 10;
-  const score = Math.round(Math.min(100, posScore + sizeScore + angleOrLightBonus));
+  const edgePenalty = hasEdgeClippedFace ? 18 : 0;
+  const score = Math.round(Math.max(0, Math.min(100, posScore + sizeScore + angleOrLightBonus - edgePenalty)));
 
   // Build crisp live AI telemetry chips
-  const subjectLabel = primary.kind === 'face' ? 'Wajah' : primary.label;
+  const subjectLabel = isMultiFace
+    ? `${faceCount} Wajah`
+    : primary.kind === 'face'
+      ? 'Wajah'
+      : primary.label;
   const telemetry: TelemetryChip[] = [
     {
-      label: activeScene === 'food' ? 'Hidangan' : 'Subjek',
-      value: subjectLabel,
-      status: posAligned ? 'good' : 'neutral',
+      label: activeScene === 'food' ? 'Hidangan' : isMultiFace ? 'Multi-Face' : 'Subjek',
+      value: isMultiFace ? `${faceCount} Orang` : subjectLabel,
+      status: posAligned ? 'good' : hasEdgeClippedFace ? 'warn' : 'neutral',
     },
   ];
+
+  if (isMultiFace) {
+    telemetry.push({
+      label: 'Framing',
+      value: hasEdgeClippedFace ? 'Tepi Mepet' : 'Semua Masuk',
+      status: hasEdgeClippedFace ? 'warn' : 'good',
+    });
+  }
 
   if (angleGuidance) {
     telemetry.push({
@@ -876,7 +981,7 @@ export function computeCompositionGuidance(params: {
       value: light.hasStrongLightSource ? 'Kuat' : 'Lemah',
       status: light.hasStrongLightSource ? 'good' : 'warn',
     });
-  } else if (!angleGuidance) {
+  } else if (!angleGuidance && !isMultiFace) {
     telemetry.push({
       label: 'Jarak',
       value: zoomSuggestion.action === 'ideal' ? 'Pas' : zoomSuggestion.label,
@@ -889,7 +994,7 @@ export function computeCompositionGuidance(params: {
     subjectLabel,
     subjectAnchor,
     targetPoint,
-    subjectBox: primary.box,
+    subjectBox: activeSubjectBox,
     dx,
     dy,
     distance,
@@ -905,6 +1010,9 @@ export function computeCompositionGuidance(params: {
     autoScene,
     effectiveSceneId: activeScene,
     recommendedAngle,
+    faceBoxes: faceBoxes.length > 0 ? faceBoxes : undefined,
+    faceCount,
+    hasEdgeClippedFace,
   };
 }
 

@@ -158,37 +158,52 @@ export function detectAutoScene(params: {
     }
   }
 
-  // 3. Portrait / Person Detection
+  // 3. Portrait / Group Portrait / Person Detection
   if (faces.length > 0 || people.length > 0) {
+    const isGroup = faces.length >= 2;
     const hasCloseFace = faces.some((f) => f.box.height >= 0.18);
     const primaryPerson = (faces.length > 0 ? faces : people).reduce((best, cur) =>
       cur.box.width * cur.box.height > best.box.width * best.box.height ? cur : best
     );
 
-    const recommendedAngle: AngleRecommendation = hasCloseFace
+    const recommendedAngle: AngleRecommendation = isGroup
       ? {
-          label: 'Eye-Level 88°',
+          label: 'Group Level 88°',
           targetBeta: 88,
           tolerance: 10,
           rollTolerance: 5,
-          reason: 'Sejajar mata (~88°) agar proporsi wajah & garis rahang natural',
+          reason: `${faces.length} wajah terdeteksi — sejajar mata & horizon lurus agar semua proporsional`,
         }
-      : {
-          label: 'Slight Low 96°',
-          targetBeta: 96,
-          tolerance: 11,
-          rollTolerance: 6,
-          reason: 'Sedikit dari bawah (~96°) agar postur subjek terlihat lebih proporsional',
-        };
+      : hasCloseFace
+        ? {
+            label: 'Eye-Level 88°',
+            targetBeta: 88,
+            tolerance: 10,
+            rollTolerance: 5,
+            reason: 'Sejajar mata (~88°) agar proporsi wajah & garis rahang natural',
+          }
+        : {
+            label: 'Slight Low 96°',
+            targetBeta: 96,
+            tolerance: 11,
+            rollTolerance: 6,
+            reason: 'Sedikit dari bawah (~96°) agar postur subjek terlihat lebih proporsional',
+          };
 
     return {
       kind: 'portrait',
       effectiveSceneId: 'portrait',
-      label: hasCloseFace ? 'Portrait Wajah' : 'Portrait Subjek',
-      confidence: Math.min(0.97, 0.72 + primaryPerson.score * 0.24),
-      reason: hasCloseFace
-        ? 'Wajah terdeteksi — komposisi garis mata 1/3 atas'
-        : 'Subjek orang terdeteksi — framing Rule of Thirds',
+      label: isGroup
+        ? `Group Portrait (${faces.length} Wajah)`
+        : hasCloseFace
+          ? 'Portrait Wajah'
+          : 'Portrait Subjek',
+      confidence: Math.min(0.98, (isGroup ? 0.78 : 0.72) + primaryPerson.score * 0.22),
+      reason: isGroup
+        ? `${faces.length} wajah terdeteksi — framing otomatis agar semua wajah masuk & sejajar`
+        : hasCloseFace
+          ? 'Wajah terdeteksi — komposisi garis mata 1/3 atas'
+          : 'Subjek orang terdeteksi — framing Rule of Thirds',
       recommendedAngle,
     };
   }

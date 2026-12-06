@@ -135,4 +135,23 @@ describe('autoSceneDetector', () => {
     expect(res.isAligned).toBe(true);
     expect(res.score).toBeGreaterThanOrEqual(80);
   });
+
+  it('detects Group Portrait with face count when 2+ faces are visible in Auto mode', () => {
+    const f1: DetectedSubject = {
+      kind: 'face',
+      label: 'Wajah',
+      score: 0.91,
+      box: { x: 0.2, y: 0.25, width: 0.18, height: 0.22 },
+    };
+    const f2: DetectedSubject = {
+      kind: 'face',
+      label: 'Wajah',
+      score: 0.89,
+      box: { x: 0.62, y: 0.26, width: 0.18, height: 0.22 },
+    };
+    const res = detectAutoScene({ subjects: [f1, f2], light: balancedLight });
+    expect(res.kind).toBe('portrait');
+    expect(res.label).toContain('2 Wajah');
+    expect(res.recommendedAngle.targetBeta).toBe(88);
+  });
 });

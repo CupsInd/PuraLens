@@ -212,4 +212,49 @@ describe('compositionEngine', () => {
     expect(lowSun.lightTargetPoint).toBeDefined();
     expect(lowSun.instruction).toContain('atas');
   });
+
+  it('tracks multiple faces in portrait mode, frames group center, and warns when a face clips the frame edge', () => {
+    const faceLeft: DetectedSubject = {
+      kind: 'face',
+      label: 'Wajah',
+      score: 0.92,
+      box: { x: 0.22, y: 0.28, width: 0.18, height: 0.22 },
+    };
+    const faceRight: DetectedSubject = {
+      kind: 'face',
+      label: 'Wajah',
+      score: 0.9,
+      box: { x: 0.6, y: 0.28, width: 0.18, height: 0.22 },
+    };
+
+    const alignedGroup = computeCompositionGuidance({
+      subjects: [faceRight, faceLeft], // unsorted on purpose to verify left-to-right sort
+      sceneId: 'portrait',
+      light: neutralLight,
+      currentZoom: 1,
+    });
+    expect(alignedGroup.faceCount).toBe(2);
+    expect(alignedGroup.faceBoxes?.length).toBe(2);
+    expect(alignedGroup.faceBoxes?.[0].x).toBeLessThan(alignedGroup.faceBoxes?.[1].x ?? 1);
+    expect(alignedGroup.isAligned).toBe(true);
+    expect(alignedGroup.instruction).toContain('2 Wajah');
+
+    // Push right face against right edge -> should warn and suggest zoom out / step back
+    const clippedRightFace: DetectedSubject = {
+      kind: 'face',
+      label: 'Wajah',
+      score: 0.88,
+      box: { x: 0.82, y: 0.28, width: 0.16, height: 0.22 },
+    };
+    const clippedGroup = computeCompositionGuidance({
+      subjects: [faceLeft, clippedRightFace],
+      sceneId: 'portrait',
+      light: neutralLight,
+      currentZoom: 1.5,
+    });
+    expect(clippedGroup.hasEdgeClippedFace).toBe(true);
+    expect(clippedGroup.isAligned).toBe(false);
+    expect(clippedGroup.zoomSuggestion.action).toBe('zoom_out');
+    expect(clippedGroup.instruction).toContain('mepet');
+  });
 });

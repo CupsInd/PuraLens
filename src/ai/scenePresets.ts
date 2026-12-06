@@ -62,9 +62,9 @@ export const SCENE_PRESETS: Record<SceneId, ScenePreset> = {
     id: 'portrait',
     name: 'Auto & Portrait',
     shortName: 'Portrait',
-    tagline: 'Rule of Thirds & Natural Crisp',
+    tagline: 'Multi-Face Rule of Thirds & Natural Crisp',
     description:
-      'Deteksi wajah dan subjek utama otomatis dengan panduan garis mata 1/3 atas serta warna kulit natural.',
+      'Deteksi satu hingga banyak wajah otomatis dengan panduan garis mata 1/3 atas, cegah wajah terpotong tepi, & warna kulit natural.',
     shootingTip: 'Sejajarkan mata subjek dengan lingkaran target di sepertiga atas.',
     autoEditSummary: 'Balanced S-Curve, natural skin tone, & soft background vignette',
     accentColor: '#34d399',
